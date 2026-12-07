@@ -1,0 +1,36 @@
+[Unit]
+Description=Enterprise Cloud Drive (YunPan) Service
+Documentation=https://example.internal/yunpan
+# 网络与远程文件系统就绪后再启动，避免 SMB 挂载时网络未通
+After=network-online.target remote-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 运行用户：SMB/CIFS 自动挂载依赖 mount.cifs，需要 root（或具备 CAP_SYS_ADMIN）。
+# 若仅使用“本地磁盘”策略，或共享已由运维通过 fstab/autofs 预先挂载，
+# 可将 User/Group 改为专用低权限账号（如 yunpan），并同时去掉对 root 的依赖。
+User=root
+Group=root
+WorkingDirectory=/opt/yunpan/server
+
+# 环境变量统一从 /etc/yunpan/yunpan.env 读取（由部署脚本生成）
+EnvironmentFile=-/etc/yunpan/yunpan.env
+
+# Node 安装到 /usr/local/bin（见 deploy/install.sh）；若系统 Node 在别处请改此路径
+ExecStart=/usr/local/bin/node src/index.js
+
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+
+# 文件描述符上限（上传并发、SMB 连接较多时调高）
+LimitNOFILE=65536
+
+# 安全加固：不重置权限边界（保留 mount/umount 所需能力），但可限制核心转储与地址空间随机化
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=false
+
+[Install]
+WantedBy=multi-user.target
