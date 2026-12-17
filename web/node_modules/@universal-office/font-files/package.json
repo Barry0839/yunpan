@@ -1,0 +1,33 @@
+{
+  "name": "@universal-office/font-files",
+  "version": "0.10.0",
+  "description": "Universal Office — the open, metric-compatible fonts (Liberation Sans/Serif/Mono, Carlito, Caladea) used by the Universal Office web components. Serve this folder and point the components' `fonts` attribute at it.",
+  "homepage": "https://universaloffice.org/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/erichideyuki/universal-office.git",
+    "directory": "shared/fonts/packages/font-files"
+  },
+  "bugs": {
+    "url": "https://github.com/erichideyuki/universal-office/issues"
+  },
+  "funding": {
+    "type": "github",
+    "url": "https://github.com/sponsors/erichideyuki"
+  },
+  "files": [
+    "*.ttf",
+    "LICENSE-*.txt",
+    "README.md"
+  ],
+  "keywords": [
+    "fonts",
+    "ttf",
+    "liberation",
+    "carlito",
+    "caladea",
+    "metric-compatible",
+    "universal-office"
+  ],
+  "license": "OFL-1.1 AND Apache-2.0"
+}

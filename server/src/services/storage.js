@@ -2,14 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { db } from '../db.js';
+import { STORAGE_DIR } from '../config.js';
 import { ensureSmbConnection, isSmbConnected, accessRoot } from './smb.js';
 
-export function getPolicy(id) {
-  return db.prepare('SELECT * FROM storage_policies WHERE id = ?').get(id);
+export async function getPolicy(id) {
+  return await db.prepare('SELECT * FROM storage_policies WHERE id = ?').get(id);
 }
 
-export function defaultPolicy() {
-  return db
+export async function defaultPolicy() {
+  return await db
     .prepare(
       "SELECT * FROM storage_policies WHERE status = 'enabled' ORDER BY is_default DESC, id ASC LIMIT 1"
     )
@@ -47,12 +48,13 @@ function moveFile(src, dest) {
  * - 哈希相同说明内容完全一致，直接复用已有对象并增加引用计数；
  * - 引用计数归零时才真正删除对象，保证多文件共享同一内容时不误删。
  */
-export function storeObject(tmpPath, hash, size, policy) {
-  const existing = db.prepare('SELECT * FROM objects WHERE hash = ?').get(hash);
+export async function storeObject(tmpPath, hash, size, policy) {
+  const existing = await db.prepare('SELECT * FROM objects WHERE hash = ?').get(hash);
   if (existing) {
-    db.prepare('UPDATE objects SET ref_count = ref_count + 1 WHERE hash = ?').run(hash);
+    await db.prepare('UPDATE objects SET ref_count = ref_count + 1 WHERE hash = ?').run(hash);
     if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-    return existing;
+    // 返回自增后的记录，调用方据此判断是否命中已有对象（秒传）
+    return await db.prepare('SELECT * FROM objects WHERE hash = ?').get(hash);
   }
   const key = `objects/${hash.slice(0, 2)}/${hash}`;
   const full = path.join(accessRoot(policy), key);
@@ -60,29 +62,43 @@ export function storeObject(tmpPath, hash, size, policy) {
   ensureSmbConnection(policy);
   fs.mkdirSync(path.dirname(full), { recursive: true });
   moveFile(tmpPath, full);
-  db.prepare(
+  await db.prepare(
     'INSERT INTO objects (hash, size, ref_count, object_key, policy_id, created_at) VALUES (?, ?, 1, ?, ?, ?)'
   ).run(hash, size, key, policy.id, new Date().toISOString());
-  return db.prepare('SELECT * FROM objects WHERE hash = ?').get(hash);
+  return await db.prepare('SELECT * FROM objects WHERE hash = ?').get(hash);
 }
 
-export function objectPath(object) {
-  const policy = getPolicy(object.policy_id);
+export async function objectPath(object) {
+  const policy = await getPolicy(object.policy_id);
   if (!policy) return null;
   // 读取对象前同样要确保 SMB 会话存在（下载、预览、删除都会走这里）
   ensureSmbConnection(policy);
   return path.join(accessRoot(policy), object.object_key);
 }
 
+/**
+ * 生成 Nginx X-Accel-Redirect 内部路径（/__objects/...），由 Nginx 零拷贝直出文件。
+ * 仅当对象位于本地存储的 STORAGE_DIR 下时可用；SMB 或自定义根路径返回 null，退回 Node 流式输出。
+ */
+export async function xAccelPath(object) {
+  const policy = await getPolicy(object.policy_id);
+  if (!policy || policy.driver !== 'local') return null;
+  const base = path.resolve(STORAGE_DIR);
+  const full = path.resolve(accessRoot(policy), object.object_key);
+  const rel = path.relative(base, full);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null;
+  return `/__objects/${rel.split(path.sep).map(encodeURIComponent).join('/')}`;
+}
+
 /** 释放一次对象引用：仅当引用计数降到 0 时才删除物理对象与数据库记录 */
-export function releaseObject(hash) {
-  const object = db.prepare('SELECT * FROM objects WHERE hash = ?').get(hash);
+export async function releaseObject(hash) {
+  const object = await db.prepare('SELECT * FROM objects WHERE hash = ?').get(hash);
   if (!object) return;
   if (object.ref_count > 1) {
-    db.prepare('UPDATE objects SET ref_count = ref_count - 1 WHERE hash = ?').run(hash);
+    await db.prepare('UPDATE objects SET ref_count = ref_count - 1 WHERE hash = ?').run(hash);
     return;
   }
-  const full = objectPath(object);
+  const full = await objectPath(object);
   if (full && fs.existsSync(full)) {
     try {
       fs.unlinkSync(full);
@@ -90,11 +106,11 @@ export function releaseObject(hash) {
       /* ignore */
     }
   }
-  db.prepare('DELETE FROM objects WHERE hash = ?').run(hash);
+  await db.prepare('DELETE FROM objects WHERE hash = ?').run(hash);
 }
 
-export function policyUsage(policyId) {
-  return db
+export async function policyUsage(policyId) {
+  return await db
     .prepare('SELECT COUNT(*) AS objects, COALESCE(SUM(size), 0) AS bytes FROM objects WHERE policy_id = ?')
     .get(policyId);
 }

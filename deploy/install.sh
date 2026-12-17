@@ -8,8 +8,8 @@
 # 脚本会完成：安装 Node.js（>=22.5，node:sqlite 依赖）与 cifs-utils、
 # 构建前端、部署后端与前端产物、写入 systemd 服务并启动。
 #
-# 离线安装：若安装包内含 offline/node-*-linux-x64.tar.xz、web/dist 和
-# server/node_modules，则直接使用这些预置内容，不访问网络。
+# 离线安装：若安装包内含 offline/node-*-linux-x64.tar.xz、offline/nginx/*.deb|*.rpm、
+# web/dist 和 server/node_modules，则直接使用这些预置内容，不访问网络。
 #
 set -euo pipefail
 
@@ -23,6 +23,7 @@ NODE_URL_CACHE=""                            # 内网 Node 镜像地址，非空
 NPM_REGISTRY=""                              # 可选：npm 镜像，如 https://registry.npmmirror.com
 JWT_SECRET=""                                # 留空则自动生成并写入 env（推荐留空）
 INITIAL_ADMIN_PASSWORD=""                    # 留空则随机生成并写入密码文件
+USE_NGINX="${USE_NGINX:-0}"                  # 设为 1 时由 Nginx 终止 TLS、托管静态资源并直出文件（未安装时自动从 offline/nginx 离线安装）
 # =================================================
 
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -164,6 +165,80 @@ ensure_cifs() {
   fi
 }
 
+# 解析 Nginx 可执行文件路径（兼容 PATH 中缺少 /usr/sbin 的场景）
+nginx_bin() {
+  if command -v nginx >/dev/null 2>&1; then
+    command -v nginx
+  elif [ -x /usr/sbin/nginx ]; then
+    echo /usr/sbin/nginx
+  fi
+}
+
+has_nginx() { [ -n "$(nginx_bin)" ]; }
+
+nginx_version() { "$(nginx_bin)" -v 2>&1 | sed 's/^nginx version: //'; }
+
+# Nginx 预检查：已安装则跳过；缺失时先按系统包管理器格式（DEB/RPM）从 offline/nginx 离线安装，
+# 无匹配离线包时再退回本机软件源。$1=1 表示本次部署启用 Nginx 前置（USE_NGINX=1），
+# 为 0 时安装后停用服务，避免默认站点占用 80 端口与 Node 的 HTTP 跳转冲突。
+ensure_nginx() {
+  local required="${1:-0}"
+  if has_nginx; then
+    info "已检测到 Nginx（$(nginx_version)），跳过安装"
+    return 0
+  fi
+  local -a debs=("${OFFLINE_DIR}/nginx/"*.deb)
+  local -a rpms=("${OFFLINE_DIR}/nginx/"*.rpm)
+  local has_debs=0 has_rpms=0
+  [ -e "${debs[0]}" ] && has_debs=1
+  [ -e "${rpms[0]}" ] && has_rpms=1
+  # 先判断系统是 DEB 还是 RPM 系，避免在 RPM 系统上执行 dpkg 报“未找到命令”
+  if [ "$has_debs" = "1" ] && command -v dpkg >/dev/null 2>&1; then
+    info "从离线目录安装 Nginx DEB 包 ..."
+    dpkg -i "${debs[@]}" || warn "离线 DEB 安装失败，请检查 offline/nginx 内是否缺少依赖包"
+  elif [ "$has_rpms" = "1" ] && command -v rpm >/dev/null 2>&1; then
+    info "从离线目录安装 Nginx RPM 包 ..."
+    if command -v yum >/dev/null 2>&1; then
+      yum install -y --disablerepo='*' "${rpms[@]}" || warn "离线 RPM 安装失败"
+    elif command -v dnf >/dev/null 2>&1; then
+      dnf install -y --disablerepo='*' "${rpms[@]}" || warn "离线 RPM 安装失败"
+    else
+      rpm -Uvh --force "${rpms[@]}" || warn "离线 RPM 安装失败"
+    fi
+  elif [ "$required" != "1" ]; then
+    info "未启用 Nginx 前置，跳过 Nginx 安装"
+    return 0
+  else
+    # 启用反代但离线包与当前系统格式不匹配（或无离线包）：说明原因后尝试本机软件源
+    if [ "$has_debs" = "1" ] && ! command -v dpkg >/dev/null 2>&1; then
+      warn "离线包为 DEB 格式，但当前系统未检测到 dpkg（属 RPM 系），请将 nginx 的 rpm 包放入 offline/nginx/"
+    elif [ "$has_rpms" = "1" ] && ! command -v rpm >/dev/null 2>&1; then
+      warn "离线包为 RPM 格式，但当前系统未检测到 rpm，请将 nginx 的 deb 包放入 offline/nginx/"
+    else
+      warn "未找到 Nginx 离线安装包（offline/nginx/*.deb|*.rpm），尝试使用本机软件源安装"
+    fi
+    if command -v apt-get >/dev/null 2>&1; then
+      apt-get install -y nginx || warn "Nginx 安装失败"
+    elif command -v yum >/dev/null 2>&1; then
+      yum install -y nginx || warn "Nginx 安装失败"
+    elif command -v dnf >/dev/null 2>&1; then
+      dnf install -y nginx || warn "Nginx 安装失败"
+    fi
+  fi
+  if ! has_nginx; then
+    if [ "$required" = "1" ]; then
+      fail "USE_NGINX=1 但 Nginx 未安装成功，请将匹配本机系统的安装包放入 offline/nginx/ 后重试"
+    fi
+    warn "Nginx 未安装，本次部署不使用反代，继续执行"
+    return 0
+  fi
+  info "Nginx 安装完成：$(nginx_version)"
+  if [ "$required" != "1" ]; then
+    systemctl disable --now nginx >/dev/null 2>&1 || true
+    info "当前未启用 Nginx 前置（USE_NGINX=0），已停止 Nginx 服务以避免占用 80 端口"
+  fi
+}
+
 build_web() {
   # 安装包已包含预构建产物时无需联网安装前端依赖
   if [ -f "$SRC_DIR/web/dist/index.html" ]; then
@@ -207,6 +282,44 @@ deploy_files() {
   npm install "${reg[@]}" --omit=dev --no-audit --no-fund || fail "后端依赖安装失败"
 }
 
+# 数据库配置：首次安装时从示例生成 config.json（默认 SQLite，零配置可用）；
+# 已存在则保留，避免重复安装覆盖管理员已填写的 MySQL / PostgreSQL 连接信息
+ensure_config() {
+  local example="$SRC_DIR/config.example.json"
+  local target="$APP_DIR/config.json"
+  if [ -f "$target" ]; then
+    info "检测到已有 config.json，保留现有数据库配置"
+    return 0
+  fi
+  if [ -f "$example" ]; then
+    cp -f "$example" "$target"
+    chmod 600 "$target" 2>/dev/null || true
+    info "已生成数据库配置文件 ${target}（默认 SQLite；切换 MySQL/PostgreSQL 时修改 driver 与连接信息后重启服务）"
+  else
+    warn "未找到 config.example.json，将使用内置默认 SQLite 配置"
+  fi
+}
+
+# 生成自签名 TLS 证书（HTTPS 强制加密）；已存在则跳过，允许后续替换为正式证书
+ensure_tls() {
+  local cert="$DATA_DIR/tls/cert.pem" key="$DATA_DIR/tls/key.pem"
+  mkdir -p "$DATA_DIR/tls"
+  if [ -f "$cert" ] && [ -f "$key" ]; then
+    info "检测到已有 TLS 证书，跳过生成"
+    return 0
+  fi
+  if command -v openssl >/dev/null 2>&1; then
+    info "生成自签名 TLS 证书（HTTPS）..."
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout "$key" -out "$cert" \
+      -days 3650 -subj "/CN=yunpan" >/dev/null 2>&1 \
+      || warn "自签名证书生成失败，服务启动时将尝试自动生成或回退 HTTP"
+    chmod 600 "$key" 2>/dev/null || true
+    chmod 644 "$cert" 2>/dev/null || true
+  else
+    warn "未找到 openssl，无法生成自签名证书；服务首次启动时会尝试自动生成"
+  fi
+}
+
 setup_service() {
   info "写入环境变量并安装 systemd 服务..."
   mkdir -p /etc/yunpan
@@ -214,8 +327,18 @@ setup_service() {
   {
     echo "DATA_DIR=${DATA_DIR}"
     echo "PORT=${PORT}"
+    echo "HTTPS_PORT=${PORT}"
+    echo "HTTP_PORT=80"
+    echo "HTTPS_CERT=${DATA_DIR}/tls/cert.pem"
+    echo "HTTPS_KEY=${DATA_DIR}/tls/key.pem"
     echo "JWT_SECRET=${JWT_SECRET}"
     [ -n "$INITIAL_ADMIN_PASSWORD" ] && echo "INITIAL_ADMIN_PASSWORD=${INITIAL_ADMIN_PASSWORD}" || true
+    # Nginx 前置：Node 只监听内网 HTTP，下载/预览交给 Nginx 直出
+    if [ "$USE_NGINX" = "1" ]; then
+      echo "BEHIND_NGINX=1"
+      echo "USE_X_ACCEL=1"
+      echo "BIND_HOST=127.0.0.1"
+    fi
   } > /etc/yunpan/yunpan.env
   chmod 640 /etc/yunpan/yunpan.env
 
@@ -225,18 +348,48 @@ setup_service() {
   systemctl restart yunpan || fail "启动服务失败，请执行 journalctl -u yunpan -e 查看日志"
 }
 
+# 可选：Nginx 前置（TLS 终止、静态资源托管、登录限流、文件 X-Accel-Redirect 直出）
+setup_nginx() {
+  [ "$USE_NGINX" = "1" ] || return 0
+  if ! has_nginx; then
+    warn "未检测到 nginx，已跳过反代配置"
+    warn "安装 nginx 后可手动启用：sed -e 's#__APP_DIR__#${APP_DIR}#g' -e 's#__DATA_DIR__#${DATA_DIR}#g' -e 's#__PORT__#${PORT}#g' ${SRC_DIR}/deploy/nginx.conf > /etc/nginx/conf.d/yunpan.conf"
+    return 0
+  fi
+  info "写入 Nginx 配置 /etc/nginx/conf.d/yunpan.conf ..."
+  sed -e "s#__APP_DIR__#${APP_DIR}#g" \
+      -e "s#__DATA_DIR__#${DATA_DIR}#g" \
+      -e "s#__PORT__#${PORT}#g" \
+      "$SRC_DIR/deploy/nginx.conf" > /etc/nginx/conf.d/yunpan.conf
+  if ! "$(nginx_bin)" -t >/dev/null 2>&1; then
+    warn "Nginx 配置校验失败，请检查 /etc/nginx/conf.d/yunpan.conf，必要时删除与之冲突的 default.conf"
+    return 0
+  fi
+  systemctl enable nginx >/dev/null 2>&1 || true
+  systemctl restart nginx || warn "Nginx 重启失败，请手动执行 systemctl restart nginx"
+  info "Nginx 已启用：TLS 由 Nginx 终止，Node 仅监听 127.0.0.1:${PORT}"
+}
+
 # ------------------------------------------------------------
 mkdir -p "$DATA_DIR/tmp" "$DATA_DIR/storage" "$DATA_DIR/mounts"
 
 ensure_node
 ensure_cifs
+ensure_nginx "$USE_NGINX"
 build_web
 deploy_files
+ensure_config
+ensure_tls
 setup_service
+setup_nginx
 
 echo
 info "部署完成，当前版本：${APP_VERSION}"
-info "健康检查：curl http://127.0.0.1:${PORT}/api/health"
+if [ "$USE_NGINX" = "1" ]; then
+  info "健康检查：curl -k https://127.0.0.1/api/health"
+else
+  info "健康检查：curl -k https://127.0.0.1:${PORT}/api/health"
+fi
 if [ -n "$INITIAL_ADMIN_PASSWORD" ]; then
   info "管理员账号 admin，初始密码已在 /etc/yunpan/yunpan.env 中指定"
 else

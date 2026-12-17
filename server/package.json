@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "企业云盘服务端：Express + SQLite",
+  "description": "企业云盘服务端：Express + SQLite / MySQL 8.0 / PostgreSQL 14+",
   "scripts": {
     "dev": "node --watch src/index.js",
     "start": "node src/index.js"
@@ -13,6 +13,8 @@
     "express": "^4.21.2",
     "jsonwebtoken": "^9.0.2",
     "mime-types": "^2.1.35",
-    "multer": "^2.0.0"
+    "mysql2": "^3.11.0",
+    "pg": "^8.13.0",
+    "word-extractor": "^1.0.4"
   }
 }

@@ -50,18 +50,31 @@ rm -f "/etc/yunpan/yunpan.env"
 rmdir /etc/yunpan 2>/dev/null || true
 systemctl daemon-reload
 
-# 4. 删除应用目录
+# 4. 移除 Nginx 反代配置（只删本应用的配置，不卸载系统 Nginx，避免影响其他站点）
+if [ -f /etc/nginx/conf.d/yunpan.conf ]; then
+  info "移除 Nginx 反代配置 /etc/nginx/conf.d/yunpan.conf ..."
+  rm -f /etc/nginx/conf.d/yunpan.conf
+  if command -v nginx >/dev/null 2>&1 || [ -x /usr/sbin/nginx ]; then
+    systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null \
+      || warn "Nginx 配置已删除，但重载失败，请手动执行 systemctl reload nginx"
+  fi
+fi
+
+# 5. 删除应用目录
 if [ -d "$APP_DIR" ]; then
   info "删除应用目录 ${APP_DIR} ..."
   rm -rf "$APP_DIR"
 fi
 
-# 5. 清理数据目录（仅 --purge-data 时执行）
+# 6. 清理数据目录（仅 --purge-data 时执行）
 if [ "$PURGE" -eq 1 ]; then
   info "删除数据目录 ${DATA_DIR} ..."
   rm -rf "$DATA_DIR"
 else
   info "已保留数据目录：${DATA_DIR}（如需彻底删除请加 --purge-data）"
+  if [ -d /opt/yunpan-backups ]; then
+    info "升级备份保留在 /opt/yunpan-backups（如需清理请手动删除）"
+  fi
 fi
 
 echo

@@ -4,18 +4,25 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "predev": "node scripts/copy-viewer-assets.mjs",
     "dev": "vite",
+    "prebuild": "node scripts/copy-viewer-assets.mjs",
     "build": "vite build",
     "preview": "vite preview"
   },
   "dependencies": {
     "@ant-design/icons": "^5.6.1",
+    "@flyfish-dev/cad-viewer": "^0.8.4",
+    "@universal-office/document-viewer": "^0.10.0",
+    "@universal-office/slides-viewer": "^0.10.0",
     "antd": "^5.22.6",
     "axios": "^1.7.9",
     "dayjs": "^1.11.13",
+    "docx-preview": "^0.4.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "react-router-dom": "^6.28.1"
+    "react-router-dom": "^6.28.1",
+    "visio-vanilla-viewer": "^2.2.1"
   },
   "devDependencies": {
     "@types/react": "^18.3.18",

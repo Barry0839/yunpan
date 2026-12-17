@@ -1,8 +1,8 @@
 import { db } from '../db.js';
 import { now } from '../utils/misc.js';
 
-export function audit(actor, action, targetType, targetId, detail = {}, ip = '') {
-  db.prepare(
+export async function audit(actor, action, targetType, targetId, detail = {}, ip = '') {
+  await db.prepare(
     'INSERT INTO audit_logs (actor_id, actor_name, action, target_type, target_id, detail, ip, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
   ).run(
     actor?.id ?? null,
@@ -16,7 +16,7 @@ export function audit(actor, action, targetType, targetId, detail = {}, ip = '')
   );
 }
 
-export function queryAudit({ from, to, action, actor, actorIds, page = 1, pageSize = 20 }) {
+export async function queryAudit({ from, to, action, actor, actorIds, page = 1, pageSize = 20 }) {
   const where = [];
   const params = [];
   if (from) {
@@ -44,12 +44,12 @@ export function queryAudit({ from, to, action, actor, actorIds, page = 1, pageSi
     where.push('1 = 0');
   }
   const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
-  const total = db.prepare(`SELECT COUNT(*) AS c FROM audit_logs ${clause}`).get(...params).c;
+  const total = (await db.prepare(`SELECT COUNT(*) AS c FROM audit_logs ${clause}`).get(...params)).c;
   // 分页参数做上限保护，避免一次拉取过多数据
   const safePage = Math.max(1, Number(page) || 1);
   const safeSize = Math.min(100, Math.max(1, Number(pageSize) || 20));
   // 左连用户表带出操作人工号，供日志页展示；ORDER BY 必须限定主表避免与 users.id 歧义
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT audit_logs.*, u.employee_no AS actor_employee_no
        FROM audit_logs LEFT JOIN users u ON u.id = audit_logs.actor_id
@@ -59,7 +59,7 @@ export function queryAudit({ from, to, action, actor, actorIds, page = 1, pageSi
   return { total, page: safePage, pageSize: safeSize, items: rows };
 }
 
-export function auditAll({ from, to, action, actor, actorIds }) {
+export async function auditAll({ from, to, action, actor, actorIds }) {
   const where = [];
   const params = [];
   if (from) {
@@ -87,7 +87,7 @@ export function auditAll({ from, to, action, actor, actorIds }) {
   }
   const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
   // 导出上限 5000 条，避免一次导出拖垮服务；同样左连用户表带出工号
-  return db
+  return await db
     .prepare(
       `SELECT audit_logs.*, u.employee_no AS actor_employee_no
        FROM audit_logs LEFT JOIN users u ON u.id = audit_logs.actor_id
@@ -95,3 +95,4 @@ export function auditAll({ from, to, action, actor, actorIds }) {
     )
     .all(...params);
 }
+

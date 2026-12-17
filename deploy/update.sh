@@ -45,6 +45,8 @@ for arg in "$@"; do
   esac
 done
 SRC_DIR="${SRC_ARG:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+# 离线资源目录：内置 Node 运行时、可选的 Nginx 安装包
+OFFLINE_DIR="${SRC_DIR}/offline"
 
 # 读取软件版本：VERSION 为 k-v 格式（VERSION= / BUILD_TIME=），兼容早期纯文本；
 # 文件缺失或缺少版本行时回退 server/package.json
@@ -86,9 +88,116 @@ time_lt() {
   [ "$(printf '%s\n%s\n' "$1" "$2" | sort | head -n1)" = "$1" ]
 }
 
+# 解析 Nginx 可执行文件路径（兼容 PATH 中缺少 /usr/sbin 的场景）
+nginx_bin() {
+  if command -v nginx >/dev/null 2>&1; then
+    command -v nginx
+  elif [ -x /usr/sbin/nginx ]; then
+    echo /usr/sbin/nginx
+  fi
+}
+
+has_nginx() { [ -n "$(nginx_bin)" ]; }
+
+nginx_version() { "$(nginx_bin)" -v 2>&1 | sed 's/^nginx version: //'; }
+
+# Nginx 预检查（升级前）：已安装则跳过；缺失时先按系统包管理器格式（DEB/RPM）从 offline/nginx
+# 离线安装，无匹配离线包时再退回本机软件源。通过 env 中的 BEHIND_NGINX=1 或
+# /etc/nginx/conf.d/yunpan.conf 判断是否启用反代，未启用时跳过安装，避免无意义告警。
+ensure_nginx() {
+  if has_nginx; then
+    info "已检测到 Nginx（$(nginx_version)），跳过安装"
+    return 0
+  fi
+  local in_use=0
+  if grep -q '^BEHIND_NGINX=1' "$ENV_FILE" 2>/dev/null || [ -f /etc/nginx/conf.d/yunpan.conf ]; then
+    in_use=1
+  fi
+  local -a debs=("${OFFLINE_DIR}/nginx/"*.deb)
+  local -a rpms=("${OFFLINE_DIR}/nginx/"*.rpm)
+  local has_debs=0 has_rpms=0
+  [ -e "${debs[0]}" ] && has_debs=1
+  [ -e "${rpms[0]}" ] && has_rpms=1
+  # 先判断系统是 DEB 还是 RPM 系，避免在 RPM 系统上执行 dpkg 报“未找到命令”
+  if [ "$has_debs" = "1" ] && command -v dpkg >/dev/null 2>&1; then
+    info "从离线目录安装 Nginx DEB 包 ..."
+    dpkg -i "${debs[@]}" || warn "离线 DEB 安装失败，请检查 offline/nginx 内是否缺少依赖包"
+  elif [ "$has_rpms" = "1" ] && command -v rpm >/dev/null 2>&1; then
+    info "从离线目录安装 Nginx RPM 包 ..."
+    if command -v yum >/dev/null 2>&1; then
+      yum install -y --disablerepo='*' "${rpms[@]}" || warn "离线 RPM 安装失败"
+    elif command -v dnf >/dev/null 2>&1; then
+      dnf install -y --disablerepo='*' "${rpms[@]}" || warn "离线 RPM 安装失败"
+    else
+      rpm -Uvh --force "${rpms[@]}" || warn "离线 RPM 安装失败"
+    fi
+  elif [ "$in_use" != "1" ]; then
+    info "未启用 Nginx 前置，跳过 Nginx 安装"
+    return 0
+  else
+    # 启用反代但离线包与当前系统格式不匹配（或无离线包）：说明原因后尝试本机软件源
+    if [ "$has_debs" = "1" ] && ! command -v dpkg >/dev/null 2>&1; then
+      warn "离线包为 DEB 格式，但当前系统未检测到 dpkg（属 RPM 系），请将 nginx 的 rpm 包放入 offline/nginx/"
+    elif [ "$has_rpms" = "1" ] && ! command -v rpm >/dev/null 2>&1; then
+      warn "离线包为 RPM 格式，但当前系统未检测到 rpm，请将 nginx 的 deb 包放入 offline/nginx/"
+    else
+      warn "未找到 Nginx 离线安装包（offline/nginx/*.deb|*.rpm），尝试使用本机软件源安装"
+    fi
+    if command -v apt-get >/dev/null 2>&1; then
+      apt-get install -y nginx || warn "Nginx 安装失败"
+    elif command -v yum >/dev/null 2>&1; then
+      yum install -y nginx || warn "Nginx 安装失败"
+    elif command -v dnf >/dev/null 2>&1; then
+      dnf install -y nginx || warn "Nginx 安装失败"
+    fi
+  fi
+  if ! has_nginx; then
+    if [ "$in_use" = "1" ]; then
+      warn "Nginx 未安装成功，但当前启用了反代（BEHIND_NGINX=1），升级后网站可能无法访问"
+      warn "请将匹配本机系统的安装包放入 offline/nginx/ 后重新执行，或手动安装并重启 Nginx"
+    else
+      warn "Nginx 未安装，本次升级不使用反代，继续执行"
+    fi
+    return 0
+  fi
+  info "Nginx 安装完成：$(nginx_version)"
+  if [ "$in_use" = "1" ]; then
+    systemctl enable nginx >/dev/null 2>&1 || true
+    systemctl restart nginx >/dev/null 2>&1 || warn "Nginx 重启失败，请手动执行 systemctl restart nginx"
+  else
+    systemctl disable --now nginx >/dev/null 2>&1 || true
+    info "当前未启用 Nginx 前置，已停止 Nginx 服务以避免占用 80 端口"
+  fi
+}
+
+# 数据库配置：升级时保留管理员已填写的 config.json，仅刷新示例文件；
+# 首次从旧版本升级（无 config.json）时生成默认 SQLite 配置，保证行为与升级前一致
+ensure_config() {
+  local example="$SRC_DIR/config.example.json"
+  local target="$APP_DIR/config.json"
+  if [ -f "$example" ]; then
+    cp -f "$example" "$APP_DIR/config.example.json"
+  fi
+  if [ -f "$target" ]; then
+    info "保留现有数据库配置 ${target}"
+    return 0
+  fi
+  if [ -f "$example" ]; then
+    cp -f "$example" "$target"
+    chmod 600 "$target" 2>/dev/null || true
+    info "已生成数据库配置文件 ${target}（默认 SQLite；切换 MySQL/PostgreSQL 时修改 driver 与连接信息后重启服务）"
+  else
+    warn "未找到 config.example.json，将使用内置默认 SQLite 配置"
+  fi
+}
+
 [ "$(id -u)" -eq 0 ] || fail "请以 root 运行本脚本"
 [ -f "$SRC_DIR/server/src/index.js" ] || fail "未找到后端源码：${SRC_DIR}/server"
-[ -f "$SRC_DIR/web/package.json" ] || fail "未找到前端源码：${SRC_DIR}/web"
+# 离线包只带预构建的 web/dist、不含前端源码，因此两者有其一即可更新；
+# 都没有时才报错（前端源码仅在需要现场构建时才会用到 web/package.json）
+if [ ! -f "$SRC_DIR/web/dist/index.html" ] && [ ! -f "$SRC_DIR/web/package.json" ]; then
+  fail "未找到前端产物或源码：${SRC_DIR}/web（离线包需含 web/dist，源码包需含 web/package.json）"
+fi
 [ -f "$APP_DIR/server/src/index.js" ] || fail "未找到已安装应用，请先执行 deploy/install.sh"
 command -v node >/dev/null 2>&1 || fail "未找到 Node.js，请先执行 deploy/install.sh"
 command -v npm >/dev/null 2>&1 || fail "未找到 npm，请先执行 deploy/install.sh"
@@ -132,10 +241,12 @@ else
   warn "版本号无法完整识别（当前：${CURRENT_VERSION}，目标：${NEW_VERSION}），跳过版本比对"
 fi
 
-# 安装脚本允许修改端口；仅提取 PORT，不 source 整个环境文件，避免密码中的特殊字符被解析
+# 安装脚本允许修改端口；仅提取 PORT 与 BEHIND_NGINX，不 source 整个环境文件，避免密码中的特殊字符被解析
+BEHIND_NGINX=0
 if [ -f "$ENV_FILE" ]; then
   while IFS='=' read -r key value; do
     if [ "$key" = "PORT" ]; then PORT="$value"; fi
+    if [ "$key" = "BEHIND_NGINX" ]; then BEHIND_NGINX="$value"; fi
   done < "$ENV_FILE"
 fi
 case "$PORT" in
@@ -170,6 +281,9 @@ fi
 # 3. 停止服务并部署新代码
 info "停止服务 ${SERVICE} ..."
 systemctl stop "$SERVICE"
+
+# 升级前的 Nginx 预检查：已安装直接跳过，缺失时离线安装（此时端口已释放，安装后启动不会冲突）
+ensure_nginx
 
 restore_backup() {
   warn "正在恢复更新前版本 ..."
@@ -213,6 +327,8 @@ else
   printf 'VERSION=%s\nBUILD_TIME=%s\n' "$NEW_VERSION" "$(date '+%Y-%m-%d %H:%M:%S')" > "$APP_DIR/VERSION"
 fi
 
+ensure_config
+
 info "更新后端生产依赖 ..."
 cd "$APP_DIR/server"
 if node -e "require.resolve('express')" >/dev/null 2>&1; then
@@ -230,11 +346,14 @@ if ! systemctl start "$SERVICE"; then
 fi
 
 health_check() {
-  local url="http://127.0.0.1:${PORT}/api/health"
+  # 启用 Nginx 前置时 Node 只提供内部 HTTP，健康检查需用 http 协议
+  local scheme="https"
+  [ "$BEHIND_NGINX" = "1" ] && scheme="http"
+  local url="${scheme}://127.0.0.1:${PORT}/api/health"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsS --connect-timeout 2 "$url" >/dev/null 2>&1
+    curl -kfsS --connect-timeout 2 "$url" >/dev/null 2>&1
   elif command -v wget >/dev/null 2>&1; then
-    wget -q -T 2 -O /dev/null "$url" >/dev/null 2>&1
+    wget --no-check-certificate -q -T 2 -O /dev/null "$url" >/dev/null 2>&1
   else
     return 1
   fi

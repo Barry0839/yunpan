@@ -1,0 +1,14 @@
+/*! @license
+ * Padrões de hifenização "Hyphenation patterns for American English" (hyph-utf8, hyph-en-us.tex, versão 2005-05-30)
+ * https://github.com/hyphenation/tex-hyphen — sha256 do arquivo de origem:
+ * f4ffcd96c5cbc886bdad23f95dcae8edc3cd3620eae62f7946eceda97c4e68f8
+ *
+ * Copyright (C) 1990, 2004, 2005 Gerard D.C. Kuiken
+ *
+ * Inclui os padrões e as exceções de hyphen.tex (D. E. Knuth, Plain TeX) com os acréscimos de G. D. C. Kuiken (ushyphmax), sob o aviso acima.
+ *
+ * Licença: text: >
+ *     Copying and distribution of this file, with or without modification,
+ *     are permitted in any medium without royalty provided the copyright
+ *     notice and this notice are preserved.
+ */

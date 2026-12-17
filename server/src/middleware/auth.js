@@ -1,6 +1,7 @@
 import jwt from 'jsonwebtoken';
 import { db } from '../db.js';
 import { JWT_SECRET } from '../config.js';
+import { ah } from '../utils/async.js';
 import { userWithGroup } from '../services/quota.js';
 
 /**
@@ -15,7 +16,7 @@ export function signToken(user) {
   );
 }
 
-export function auth(req, res, next) {
+export const auth = ah(async (req, res, next) => {
   // 仅接受标准 Bearer 头，避免从 Cookie/查询串中读取令牌造成 CSRF/泄漏
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7) : null;
@@ -29,7 +30,7 @@ export function auth(req, res, next) {
     return res.status(401).json({ code: 'TOKEN_INVALID', message: '登录已过期，请重新登录' });
   }
   // 每次请求都回查用户：账号被删除/冻结、角色变更、令牌版本变化都会立刻生效
-  const user = userWithGroup(payload.uid);
+  const user = await userWithGroup(payload.uid);
   if (!user) {
     return res.status(401).json({ code: 'UNAUTHORIZED', message: '账号不存在' });
   }
@@ -45,7 +46,7 @@ export function auth(req, res, next) {
     return res.status(403).json({ code: 'PASSWORD_CHANGE_REQUIRED', message: '请先修改初始密码' });
   }
   next();
-}
+});
 
 export function requireRole(...roles) {
   return (req, res, next) => {
@@ -55,6 +56,30 @@ export function requireRole(...roles) {
     next();
   };
 }
+
+/**
+ * 可选登录：定向分享页需要识别访问者身份，但未登录时不直接拦截，
+ * 由具体接口返回 LOGIN_REQUIRED，便于前端展示“请先登录”引导。
+ */
+export const authOptional = ah(async (req, res, next) => {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  if (token) {
+    try {
+      const payload = jwt.verify(token, JWT_SECRET);
+      const user = await userWithGroup(payload.uid);
+      const valid =
+        user &&
+        user.status !== 'frozen' &&
+        !user.must_change_password &&
+        Number(payload.ver || 0) === Number(user.token_version || 0);
+      if (valid) req.user = user;
+    } catch {
+      /* 令牌无效按未登录处理，避免泄露具体原因 */
+    }
+  }
+  next();
+});
 
 /** 取客户端 IP：优先代理头；仅在可信反向代理后部署时使用，否则可被伪造 */
 export function clientIp(req) {

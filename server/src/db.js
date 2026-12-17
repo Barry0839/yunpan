@@ -1,12 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
-import { DB_FILE, DATA_DIR, GB, STORAGE_DIR } from './config.js';
+import { db } from './db/index.js';
+import { initSchema } from './schema.js';
+import { DATA_DIR, GB, STORAGE_DIR, DB_CONFIG } from './config.js';
 import { hashPassword, verifyPassword, randomToken } from './utils/password.js';
 import { now, addDays } from './utils/misc.js';
 
-export const db = new DatabaseSync(DB_FILE);
+// 统一异步数据库访问入口（SQLite / MySQL 8.0 / PostgreSQL 14+）
+export { db };
+export const DB_DRIVER = DB_CONFIG.driver;
 
 const ADMIN_PASSWORD_FILE = path.join(DATA_DIR, 'initial-admin-password.txt');
 
@@ -15,213 +18,25 @@ function writeAdminPasswordFile(password) {
   fs.writeFileSync(ADMIN_PASSWORD_FILE, `${password}\n`, { mode: 0o600 });
 }
 
-db.exec(`
--- WAL 提升并发读写性能；外键约束保证节点/用户/策略之间不会出现悬空引用
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
-
--- 用户组：配额、单文件上限与外部能力（外链/WebDAV）按组统一控制
-CREATE TABLE IF NOT EXISTS groups (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT NOT NULL UNIQUE,
-  quota_bytes INTEGER NOT NULL,
-  single_file_limit_bytes INTEGER NOT NULL,
-  allow_external_share INTEGER NOT NULL DEFAULT 1,
-  allow_webdav INTEGER NOT NULL DEFAULT 1,
-  created_at TEXT NOT NULL
-);
-
--- 公司主体：用户归属公司仅可从该表选择，不允许手工录入
-CREATE TABLE IF NOT EXISTS companies (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT NOT NULL UNIQUE,
-  created_at TEXT NOT NULL
-);
-
--- 部门：用户部门仅可从该表选择；users.department 存部门名，便于按名称联表展示
-CREATE TABLE IF NOT EXISTS departments (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT NOT NULL UNIQUE,
-  created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS users (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  username TEXT NOT NULL UNIQUE,
-  password_hash TEXT NOT NULL,
-  display_name TEXT NOT NULL,
-  role TEXT NOT NULL DEFAULT 'R3',
-  group_id INTEGER NOT NULL REFERENCES groups(id),
-  company_id INTEGER REFERENCES companies(id),
-  department TEXT,
-  -- 工号：5 位字符串，全局递增且创建后不可修改
-  employee_no TEXT,
-  status TEXT NOT NULL DEFAULT 'active',
-  must_change_password INTEGER NOT NULL DEFAULT 0,
-  token_version INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL,
-  last_login_at TEXT
-);
-
-CREATE TABLE IF NOT EXISTS storage_policies (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT NOT NULL UNIQUE,
-  driver TEXT NOT NULL DEFAULT 'local',
-  root_path TEXT NOT NULL,
-  access_base TEXT,
-  capacity_bytes INTEGER NOT NULL DEFAULT 0,
-  is_default INTEGER NOT NULL DEFAULT 0,
-  status TEXT NOT NULL DEFAULT 'enabled',
-  created_at TEXT NOT NULL
-);
-
--- 内容对象表：hash 为主键，多个文件节点可共享同一对象（去重），ref_count 记录引用数
-CREATE TABLE IF NOT EXISTS objects (
-  hash TEXT PRIMARY KEY,
-  size INTEGER NOT NULL,
-  ref_count INTEGER NOT NULL DEFAULT 1,
-  object_key TEXT NOT NULL,
-  policy_id INTEGER NOT NULL REFERENCES storage_policies(id),
-  created_at TEXT NOT NULL
-);
-
--- 云盘节点：文件夹与文件共用一张表；deleted_at 非空表示在回收站（软删除）
-CREATE TABLE IF NOT EXISTS nodes (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  owner_id INTEGER NOT NULL REFERENCES users(id),
-  parent_id INTEGER,
-  name TEXT NOT NULL,
-  type TEXT NOT NULL,
-  size INTEGER NOT NULL DEFAULT 0,
-  mime TEXT,
-  hash TEXT,
-  policy_id INTEGER,
-  shareable INTEGER NOT NULL DEFAULT 1,
-  deleted_at TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_nodes_owner_parent ON nodes(owner_id, parent_id);
-CREATE INDEX IF NOT EXISTS idx_nodes_deleted ON nodes(deleted_at);
-
-CREATE TABLE IF NOT EXISTS share_links (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  token TEXT NOT NULL UNIQUE,
-  node_id INTEGER NOT NULL REFERENCES nodes(id),
-  creator_id INTEGER NOT NULL REFERENCES users(id),
-  password_hash TEXT,
-  expire_at TEXT,
-  max_downloads INTEGER,
-  download_count INTEGER NOT NULL DEFAULT 0,
-  status TEXT NOT NULL DEFAULT 'active',
-  created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS audit_logs (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  actor_id INTEGER,
-  actor_name TEXT,
-  action TEXT NOT NULL,
-  target_type TEXT,
-  target_id TEXT,
-  detail TEXT,
-  ip TEXT,
-  created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_logs(created_at);
-
-CREATE TABLE IF NOT EXISTS settings (
-  key TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-);
-`);
-
-// 存量库迁移：为老版本用户表补充令牌版本列（用于登出/改密后吊销 JWT）
-const userColumns = db.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
-if (!userColumns.includes('token_version')) {
-  db.exec('ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0');
-}
-
-// 工号迁移：老库补 employee_no 列，并按用户 id 顺序为存量账号分配 00001 起的工号
-if (!userColumns.includes('employee_no')) {
-  db.exec('ALTER TABLE users ADD COLUMN employee_no TEXT');
-  const existing = db.prepare('SELECT id FROM users ORDER BY id').all();
-  const assign = db.prepare('UPDATE users SET employee_no = ? WHERE id = ?');
-  let n = 0;
-  for (const row of existing) {
-    n += 1;
-    assign.run(String(n).padStart(5, '0'), row.id);
-  }
-  // 记录当前最大工号，后续新增用户在此基础上递增
-  db.prepare(
-    "INSERT INTO settings (key, value) VALUES ('employee_no_seq', ?) ON CONFLICT(key) DO UPDATE SET value = ?"
-  ).run(String(n), String(n));
-}
-
-// 公司迁移：老库补 company_id 列
-if (!userColumns.includes('company_id')) {
-  db.exec('ALTER TABLE users ADD COLUMN company_id INTEGER');
-}
-
-// 保证至少存在一个默认公司，并把未归属公司的存量用户归入默认公司
-let defaultCompanyId = db.prepare('SELECT id FROM companies ORDER BY id LIMIT 1').get();
-if (!defaultCompanyId) {
-  const ins = db.prepare('INSERT INTO companies (name, created_at) VALUES (?, ?)').run('总公司', now());
-  defaultCompanyId = { id: Number(ins.lastInsertRowid) };
-}
-db.prepare('UPDATE users SET company_id = ? WHERE company_id IS NULL').run(defaultCompanyId.id);
-// 把存量用户里已有的部门名抽取到 departments 表，实现“仅支持选择”的部门来源
-db.prepare(
-  `INSERT OR IGNORE INTO departments (name, created_at)
-   SELECT DISTINCT department, ? FROM users WHERE department IS NOT NULL AND department != ''`
-).run(now());
-// 工号列补齐后再建唯一索引（老库需先 ALTER 才能建索引，否则启动报错）
-db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_employee_no ON users(employee_no)');
-// 若工号计数器尚未初始化，以当前用户数兜底（新建库走 seed()，正常不会到这里）
-const seqRow = db.prepare("SELECT value FROM settings WHERE key = 'employee_no_seq'").get();
-if (!seqRow) {
-  const c = db.prepare('SELECT COUNT(*) AS c FROM users').get().c;
-  db.prepare("INSERT INTO settings (key, value) VALUES ('employee_no_seq', ?)").run(String(c));
-}
-
-// 存储策略迁移：SMB/CIFS 网络共享所需的地址、共享名、凭据字段
-const policyColumns = db.prepare('PRAGMA table_info(storage_policies)').all().map((c) => c.name);
-const policyMigrations = [
-  ['smb_host', 'TEXT'],
-  ['smb_share', 'TEXT'],
-  ['smb_subpath', 'TEXT'],
-  ['smb_username', 'TEXT'],
-  ['smb_password_enc', 'TEXT'],
-];
-for (const [column, type] of policyMigrations) {
-  if (!policyColumns.includes(column)) {
-    db.exec(`ALTER TABLE storage_policies ADD COLUMN ${column} ${type}`);
-  }
-}
-
-const DEFAULT_SETTINGS = {
-  share_default_expire_days: '7',
-  share_max_expire_days: '30',
-  recycle_retention_days: '30',
-  site_name: '企业云盘',
-};
-
-function getSetting(key, fallback) {
-  const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
+async function getSetting(key, fallback) {
+  const row = await db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
   return row ? row.value : fallback;
 }
 
-for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
-  const exists = db.prepare('SELECT 1 AS x FROM settings WHERE key = ?').get(key);
-  if (!exists) db.prepare('INSERT INTO settings (key, value) VALUES (?, ?)').run(key, value);
+async function setSetting(key, value) {
+  await db
+    .prepare(
+      "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = ?"
+    )
+    .run(key, value, value);
 }
 
-function insertNode(ownerId, parentId, name, type, opts = {}) {
+async function insertNode(ownerId, parentId, name, type, opts = {}) {
   const ts = opts.createdAt || now();
-  const res = db
+  const res = await db
     .prepare(
-      `INSERT INTO nodes (owner_id, parent_id, name, type, size, mime, hash, policy_id, shareable, deleted_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`
+      `INSERT INTO nodes (owner_id, parent_id, name, type, size, mime, hash, policy_id, shareable, deleted_at, created_at, updated_at, space, encrypted)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`
     )
     .run(
       ownerId,
@@ -234,79 +49,84 @@ function insertNode(ownerId, parentId, name, type, opts = {}) {
       opts.policyId ?? null,
       opts.shareable === 0 ? 0 : 1,
       ts,
-      ts
+      ts,
+      opts.space === 'personal' ? 'personal' : 'normal',
+      opts.encrypted ? 1 : 0
     );
   return Number(res.lastInsertRowid);
 }
 
-function seedFile(ownerId, parentId, name, content, mime, policy) {
+/**
+ * 个人空间：为用户分配配额并创建「个人空间」根目录。
+ * 个人空间与「我的文件」物理隔离，仅本人可见（管理员接口均按 space 过滤），文件可临时分享。
+ */
+export async function createPersonalSpace(userId, quotaBytes) {
+  await db.prepare('UPDATE users SET personal_quota_bytes = ? WHERE id = ?').run(quotaBytes, userId);
+  return insertNode(userId, null, '个人空间', 'folder', { space: 'personal' });
+}
+
+async function seedFile(ownerId, parentId, name, content, mime, policy, space = 'normal') {
   // 内置样例文件同样走“内容哈希 + 引用计数”，与真实上传保持一致
   const buf = Buffer.from(content, 'utf8');
   const hash = crypto.createHash('sha256').update(buf).digest('hex');
-  const existing = db.prepare('SELECT * FROM objects WHERE hash = ?').get(hash);
+  const existing = await db.prepare('SELECT * FROM objects WHERE hash = ?').get(hash);
   if (existing) {
-    db.prepare('UPDATE objects SET ref_count = ref_count + 1 WHERE hash = ?').run(hash);
+    await db.prepare('UPDATE objects SET ref_count = ref_count + 1 WHERE hash = ?').run(hash);
   } else {
     const key = `objects/${hash.slice(0, 2)}/${hash}`;
     const full = path.join(policy.root_path, key);
     fs.mkdirSync(path.dirname(full), { recursive: true });
     fs.writeFileSync(full, buf);
-    db.prepare(
-      'INSERT INTO objects (hash, size, ref_count, object_key, policy_id, created_at) VALUES (?, ?, 1, ?, ?, ?)'
-    ).run(hash, buf.length, key, policy.id, now());
+    await db
+      .prepare(
+        'INSERT INTO objects (hash, size, ref_count, object_key, policy_id, created_at) VALUES (?, ?, 1, ?, ?, ?)'
+      )
+      .run(hash, buf.length, key, policy.id, now());
   }
   return insertNode(ownerId, parentId, name, 'file', {
     size: buf.length,
     mime,
     hash,
     policyId: policy.id,
+    space,
   });
 }
 
-function seed() {
+async function seed() {
   // 仅在空库时初始化演示数据，避免覆盖生产数据
-  const userCount = db.prepare('SELECT COUNT(*) AS c FROM users').get().c;
+  const userCount = (await db.prepare('SELECT COUNT(*) AS c FROM users').get()).c;
   if (userCount > 0) return;
 
   const ts = now();
-  const groupStandard = Number(
+  const mkGroup = (name, quota, singleLimit) =>
     db
       .prepare(
         'INSERT INTO groups (name, quota_bytes, single_file_limit_bytes, allow_external_share, allow_webdav, created_at) VALUES (?, ?, ?, 1, 1, ?)'
       )
-      .run('标准员工组', 15 * GB, 2 * GB, ts).lastInsertRowid
-  );
-  const groupDesign = Number(
-    db
-      .prepare(
-        'INSERT INTO groups (name, quota_bytes, single_file_limit_bytes, allow_external_share, allow_webdav, created_at) VALUES (?, ?, ?, 1, 1, ?)'
-      )
-      .run('设计部组', 30 * GB, 5 * GB, ts).lastInsertRowid
-  );
-  const groupAdminDept = Number(
-    db
-      .prepare(
-        'INSERT INTO groups (name, quota_bytes, single_file_limit_bytes, allow_external_share, allow_webdav, created_at) VALUES (?, ?, ?, 1, 1, ?)'
-      )
-      .run('行政部组', 15 * GB, 2 * GB, ts).lastInsertRowid
-  );
+      .run(name, quota, singleLimit, ts)
+      .then((res) => Number(res.lastInsertRowid));
+  const groupStandard = await mkGroup('标准员工组', 15 * GB, 2 * GB);
+  const groupDesign = await mkGroup('设计部组', 30 * GB, 5 * GB);
+  const groupAdminDept = await mkGroup('行政部组', 15 * GB, 2 * GB);
 
   const policyId = Number(
-    db
-      .prepare(
-        `INSERT INTO storage_policies (name, driver, root_path, access_base, capacity_bytes, is_default, status, created_at)
-         VALUES (?, 'local', ?, ?, ?, 1, 'enabled', ?)`
-      )
-      .run(
-        'local-ssd-01',
-        path.join(STORAGE_DIR, 'files-01'),
-        'http://localhost:4000',
-        10 * 1024 * GB,
-        ts
-      ).lastInsertRowid
+    (
+      await db
+        .prepare(
+          `INSERT INTO storage_policies (name, driver, root_path, access_base, capacity_bytes, is_default, status, created_at)
+           VALUES (?, 'local', ?, ?, ?, 1, 'enabled', ?)`
+        )
+        .run(
+          'local-ssd-01',
+          path.join(STORAGE_DIR, 'files-01'),
+          'http://localhost:4000',
+          10 * 1024 * GB,
+          ts
+        )
+    ).lastInsertRowid
   );
 
-  const policy = db.prepare('SELECT * FROM storage_policies WHERE id = ?').get(policyId);
+  const policy = await db.prepare('SELECT * FROM storage_policies WHERE id = ?').get(policyId);
   fs.mkdirSync(policy.root_path, { recursive: true });
 
   // 演示账号的工号从 00001 起按创建顺序递增
@@ -315,8 +135,8 @@ function seed() {
     employeeSeq += 1;
     return String(employeeSeq).padStart(5, '0');
   };
-  const mkUser = (username, displayName, role, groupId, department, mustChange, password = 'User@123') => {
-    const res = db
+  const mkUser = async (username, displayName, role, groupId, department, mustChange, password = 'User@123') => {
+    const res = await db
       .prepare(
         `INSERT INTO users (username, password_hash, display_name, role, group_id, company_id, department, employee_no, status, must_change_password, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`
@@ -337,16 +157,29 @@ function seed() {
   };
 
   const adminPassword = process.env.INITIAL_ADMIN_PASSWORD || randomToken(12);
-  const adminId = mkUser('admin', '系统管理员', 'R1', groupStandard, '信息中心', true, adminPassword);
+  const adminId = await mkUser('admin', '系统管理员', 'R1', groupStandard, '信息中心', true, adminPassword);
   if (!process.env.INITIAL_ADMIN_PASSWORD) writeAdminPasswordFile(adminPassword);
-  const wangwuId = mkUser('wangwu', '王五', 'R2', groupDesign, '设计部', false);
-  const zhangsanId = mkUser('zhangsan', '张三', 'R3', groupDesign, '设计部', true);
-  const lisiId = mkUser('lisi', '李四', 'R3', groupAdminDept, '行政部', true);
-  const sunqiId = mkUser('sunqi', '孙七', 'R3', groupAdminDept, '行政部', false);
+  const wangwuId = await mkUser('wangwu', '王五', 'R2', groupDesign, '设计部', false);
+  const zhangsanId = await mkUser('zhangsan', '张三', 'R3', groupDesign, '设计部', true);
+  const lisiId = await mkUser('lisi', '李四', 'R3', groupAdminDept, '行政部', true);
+  const sunqiId = await mkUser('sunqi', '孙七', 'R3', groupAdminDept, '行政部', false);
+
+  // 演示个人空间：张三 2GB、李四 1GB，仅本人可见，其中文件可临时分享
+  const zhangsanPersonal = await createPersonalSpace(zhangsanId, 2 * GB);
+  await createPersonalSpace(lisiId, GB);
+  await seedFile(
+    zhangsanId,
+    zhangsanPersonal,
+    '个人简历.md',
+    '# 个人简历\n\n仅本人可见的私人文件示例，可在「我的文件」中打开个人空间查看，并可临时分享给同事。\n',
+    'text/markdown',
+    policy,
+    'personal'
+  );
 
   // 张三：产品设计资料
-  const designFolder = insertNode(zhangsanId, null, '产品设计稿', 'folder');
-  seedFile(
+  const designFolder = await insertNode(zhangsanId, null, '产品设计稿', 'folder');
+  await seedFile(
     zhangsanId,
     designFolder,
     '品牌视觉规范.md',
@@ -354,7 +187,7 @@ function seed() {
     'text/markdown',
     policy
   );
-  seedFile(
+  await seedFile(
     zhangsanId,
     designFolder,
     '品牌标识.svg',
@@ -368,8 +201,8 @@ function seed() {
     policy
   );
 
-  const docFolder = insertNode(zhangsanId, null, '项目文档', 'folder');
-  seedFile(
+  const docFolder = await insertNode(zhangsanId, null, '项目文档', 'folder');
+  await seedFile(
     zhangsanId,
     docFolder,
     '云盘使用指南.md',
@@ -377,7 +210,7 @@ function seed() {
     'text/markdown',
     policy
   );
-  seedFile(
+  await seedFile(
     zhangsanId,
     docFolder,
     '试点验收清单.md',
@@ -387,8 +220,8 @@ function seed() {
   );
 
   // 李四：行政资料
-  const adminFolder = insertNode(lisiId, null, '行政制度', 'folder');
-  seedFile(
+  const adminFolder = await insertNode(lisiId, null, '行政制度', 'folder');
+  await seedFile(
     lisiId,
     adminFolder,
     '员工手册.md',
@@ -396,7 +229,7 @@ function seed() {
     'text/markdown',
     policy
   );
-  seedFile(
+  await seedFile(
     lisiId,
     null,
     '会议室预订表.md',
@@ -405,17 +238,27 @@ function seed() {
     policy
   );
 
-  // 外链样例
-  const guideNode = db.prepare('SELECT * FROM nodes WHERE owner_id = ? AND name = ?').get(zhangsanId, '云盘使用指南.md');
-  const brandNode = db.prepare('SELECT * FROM nodes WHERE owner_id = ? AND name = ?').get(zhangsanId, '品牌视觉规范.md');
-  db.prepare(
-    `INSERT INTO share_links (token, node_id, creator_id, password_hash, expire_at, max_downloads, download_count, status, created_at)
-     VALUES (?, ?, ?, ?, ?, 100, 3, 'active', ?)`
-  ).run('demo123456', guideNode.id, zhangsanId, hashPassword('1234'), addDays(7), ts);
-  db.prepare(
-    `INSERT INTO share_links (token, node_id, creator_id, password_hash, expire_at, max_downloads, download_count, status, created_at)
-     VALUES (?, ?, ?, NULL, ?, NULL, 12, 'active', ?)`
-  ).run('demo654321', brandNode.id, zhangsanId, addDays(20), ts);
+  // 定向分享样例：张三将文件分享给同部门的王五（部门管理员），以及整个设计部
+  const guideNode = await db
+    .prepare('SELECT * FROM nodes WHERE owner_id = ? AND name = ?')
+    .get(zhangsanId, '云盘使用指南.md');
+  const brandNode = await db
+    .prepare('SELECT * FROM nodes WHERE owner_id = ? AND name = ?')
+    .get(zhangsanId, '品牌视觉规范.md');
+  await db
+    .prepare(
+      `INSERT INTO share_links (token, node_id, creator_id, password_hash, password_plain, target_type, target_user_id,
+         approval_status, approved_at, expire_at, max_downloads, download_count, status, created_at)
+       VALUES (?, ?, ?, ?, ?, 'user', ?, 'approved', ?, ?, 100, 3, 'active', ?)`
+    )
+    .run('demo123456', guideNode.id, zhangsanId, hashPassword('1234'), '1234', wangwuId, ts, addDays(7), ts);
+  await db
+    .prepare(
+      `INSERT INTO share_links (token, node_id, creator_id, target_type, target_department,
+         approval_status, approved_at, expire_at, max_downloads, download_count, status, created_at)
+       VALUES (?, ?, ?, 'department', ?, 'approved', ?, ?, NULL, 12, 'active', ?)`
+    )
+    .run('demo654321', brandNode.id, zhangsanId, '设计部', ts, addDays(20), ts);
 
   // 审计样例
   const audits = [
@@ -428,29 +271,57 @@ function seed() {
   ];
   for (const [action, targetType, targetId, detail, ip, minutesAgo] of audits) {
     const t = new Date(Date.now() + minutesAgo * 60 * 1000).toISOString();
-    db.prepare(
-      'INSERT INTO audit_logs (actor_id, actor_name, action, target_type, target_id, detail, ip, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
-    ).run(adminId, '系统管理员', action, targetType, targetId, JSON.stringify(detail), ip, t);
+    await db
+      .prepare(
+        'INSERT INTO audit_logs (actor_id, actor_name, action, target_type, target_id, detail, ip, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+      )
+      .run(adminId, '系统管理员', action, targetType, targetId, JSON.stringify(detail), ip, t);
   }
 
   // 冻结示例账号
-  db.prepare('UPDATE users SET status = ? WHERE id = ?').run('frozen', sunqiId);
+  await db.prepare('UPDATE users SET status = ? WHERE id = ?').run('frozen', sunqiId);
+
+  // 演示账号所属部门同步到 departments 表，保证系统设置中的部门列表可用
+  await db
+    .prepare(
+      `INSERT OR IGNORE INTO departments (name, company_id, created_at)
+       SELECT DISTINCT department, company_id, ? FROM users
+       WHERE department IS NOT NULL AND department != '' AND company_id IS NOT NULL`
+    )
+    .run(ts);
 
   // 记录已用工号，后续通过管理端新建用户时在此基础上递增
-  db.prepare(
-    "INSERT INTO settings (key, value) VALUES ('employee_no_seq', ?) ON CONFLICT(key) DO UPDATE SET value = ?"
-  ).run(String(employeeSeq), String(employeeSeq));
+  await setSetting('employee_no_seq', String(employeeSeq));
 }
 
-seed();
+// 迁移与 seed 需要的默认公司 id（在 initDb 中赋值，供 seed 的 mkUser 使用）
+let defaultCompanyId = { id: 1 };
 
-// 兼容存量部署：管理员仍在使用历史固定口令时强制轮换，并置为首次登录改密
-const legacyAdmin = db.prepare("SELECT * FROM users WHERE username = 'admin'").get();
-if (legacyAdmin && verifyPassword('Admin@123', legacyAdmin.password_hash)) {
-  const password = process.env.INITIAL_ADMIN_PASSWORD || randomToken(12);
-  db.prepare('UPDATE users SET password_hash = ?, must_change_password = 1 WHERE id = ?').run(
-    hashPassword(password),
-    legacyAdmin.id
-  );
-  if (!process.env.INITIAL_ADMIN_PASSWORD) writeAdminPasswordFile(password);
+/**
+ * 数据库初始化：建表/迁移 → 空库种子数据 → 存量管理员口令轮换。
+ * 必须在任何业务查询前 await 完成（index.js 启动时调用）。
+ */
+export async function initDb() {
+  await initSchema();
+
+  let defaultCompany = await db.prepare('SELECT id FROM companies ORDER BY id LIMIT 1').get();
+  if (!defaultCompany) {
+    const ins = await db.prepare('INSERT INTO companies (name, created_at) VALUES (?, ?)').run('总公司', now());
+    defaultCompany = { id: Number(ins.lastInsertRowid) };
+  }
+  defaultCompanyId = defaultCompany;
+
+  await seed();
+
+  // 兼容存量部署：管理员仍在使用历史固定口令时强制轮换，并置为首次登录改密
+  const legacyAdmin = await db.prepare("SELECT * FROM users WHERE username = 'admin'").get();
+  if (legacyAdmin && verifyPassword('Admin@123', legacyAdmin.password_hash)) {
+    const password = process.env.INITIAL_ADMIN_PASSWORD || randomToken(12);
+    await db
+      .prepare('UPDATE users SET password_hash = ?, must_change_password = 1 WHERE id = ?')
+      .run(hashPassword(password), legacyAdmin.id);
+    if (!process.env.INITIAL_ADMIN_PASSWORD) writeAdminPasswordFile(password);
+  }
 }
+
+export { getSetting, setSetting };

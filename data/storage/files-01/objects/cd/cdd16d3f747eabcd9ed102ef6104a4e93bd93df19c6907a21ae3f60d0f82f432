@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200" viewBox="0 0 320 200">
+  <rect width="320" height="200" rx="24" fill="#2563EB"/>
+  <circle cx="92" cy="100" r="42" fill="#FFFFFF" opacity="0.92"/>
+  <path d="M150 100 L210 62 L210 138 Z" fill="#93C5FD"/>
+  <text x="238" y="112" font-size="30" font-family="Arial" fill="#FFFFFF">CV</text>
+</svg>

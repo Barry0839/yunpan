@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Router } from 'express';
-import { db } from '../db.js';
+import { db, createPersonalSpace } from '../db.js';
 import { STORAGE_DIR, GB } from '../config.js';
 import { clientIp, requireRole } from '../middleware/auth.js';
 import { audit, queryAudit, auditAll } from '../services/audit.js';
@@ -19,13 +19,14 @@ import {
 import { hashPassword } from '../utils/password.js';
 import { escapeCsv, now, safeName, toInt } from '../utils/misc.js';
 import { nextEmployeeNo, peekEmployeeNo } from '../services/hr.js';
+import { ah } from '../utils/async.js';
 
 const router = Router();
 // 管理端入口统一拦截：员工角色即便直接调用 API 也无法访问（AC-01）
 router.use(requireRole('R1', 'R2'));
 
-function settingInt(key, fallback) {
-  const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
+async function settingInt(key, fallback) {
+  const row = await db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
   return row ? Number(row.value) : fallback;
 }
 
@@ -47,6 +48,9 @@ function serializeUser(u) {
     lastLoginAt: u.last_login_at,
     usedBytes: u.used_bytes || 0,
     quotaBytes: u.quota_bytes || 0,
+    // 个人空间：配额为 0 表示未分配；个人空间容量独立于用户组配额
+    personalQuotaBytes: u.personal_quota_bytes || 0,
+    personalUsedBytes: u.personal_used_bytes || 0,
   };
 }
 
@@ -60,31 +64,31 @@ function scopedDepartment(req) {
  * - R1：undefined（不限制）
  * - R2：本部门成员 id 列表；空列表表示本部门无成员，应返回空结果
  */
-function scopedActorIds(req) {
+async function scopedActorIds(req) {
   if (req.user.role !== 'R2') return undefined;
-  return db
+  const rows = await db
     .prepare('SELECT id FROM users WHERE department = ?')
-    .all(req.user.department)
-    .map((r) => r.id);
+    .all(req.user.department);
+  return rows.map((r) => r.id);
 }
 
-/** 操作权限：R1 全部；R2 仅能管理本部门的 R3 员工，不能操作管理员或其他部门 */
+/** 操作权限：R1 全部；R2 仅能管理本部门的普通员工/外部协作者，不能操作管理员或其他部门 */
 function canTouch(req, target) {
   if (req.user.role === 'R1') return true;
   if (req.user.role !== 'R2') return false;
-  if (target.role !== 'R3') return false;
+  if (!['R3', 'R4'].includes(target.role)) return false;
   return target.department === req.user.department;
 }
 
 /* ---------------- 概览 ---------------- */
-router.get('/stats', (req, res) => {
+router.get('/stats', ah(async (req, res) => {
   // 概览接口按当前管理员的数据范围聚合：R2 只看本部门，R1 看全局。
   // 必须按角色判断是否限部门，不能用部门名的真值判断，否则未分配部门的 R2 会退化成全局统计。
   const isR2 = req.user.role === 'R2';
   const dept = isR2 ? req.user.department || '' : null;
   const userWhere = isR2 ? "WHERE COALESCE(department, '') = ?" : '';
   const userParams = isR2 ? [dept] : [];
-  const users = db
+  const users = await db
     .prepare(
       `SELECT COUNT(*) AS total,
               COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS active,
@@ -94,20 +98,20 @@ router.get('/stats', (req, res) => {
     .get(...userParams);
   const nodeJoin = isR2 ? "JOIN users u ON u.id = n.owner_id AND COALESCE(u.department, '') = ?" : '';
   // 同时统计文件、文件夹与逻辑大小：文件数只算 file，文件夹单列，避免数量口径混淆
-  const nodes = db
+  const nodes = await db
     .prepare(
       `SELECT
          COALESCE(SUM(CASE WHEN n.type = 'file' THEN 1 ELSE 0 END), 0) AS files,
          COALESCE(SUM(CASE WHEN n.type = 'file' THEN n.size ELSE 0 END), 0) AS bytes,
          COALESCE(SUM(CASE WHEN n.type = 'folder' THEN 1 ELSE 0 END), 0) AS folders
        FROM nodes n ${nodeJoin}
-       WHERE n.deleted_at IS NULL`
+       WHERE n.deleted_at IS NULL AND COALESCE(n.space, 'normal') = 'normal'`
     )
     .get(...(isR2 ? [dept] : []));
   nodes.totalItems = nodes.files + nodes.folders;
   const policyRows =
     req.user.role === 'R1'
-      ? db
+      ? await db
           .prepare(
             `SELECT p.*, COALESCE(SUM(o.size), 0) AS used_bytes, COUNT(o.hash) AS objects
              FROM storage_policies p LEFT JOIN objects o ON o.policy_id = p.id
@@ -139,7 +143,7 @@ router.get('/stats', (req, res) => {
       diskFreeBytes: disk ? disk.freeBytes : null,
     };
   });
-  const actorIds = scopedActorIds(req);
+  const actorIds = await scopedActorIds(req);
   const recentWhere =
     actorIds && actorIds.length
       ? `WHERE audit_logs.actor_id IN (${actorIds.map(() => '?').join(',')})`
@@ -147,23 +151,25 @@ router.get('/stats', (req, res) => {
         ? 'WHERE 1 = 0'
         : '';
   // 最近操作同样联表带出操作人工号，供概览页展示
-  const recent = db
-    .prepare(
-      `SELECT audit_logs.*, u.employee_no AS actor_employee_no
+  const recent = (
+    await db
+      .prepare(
+        `SELECT audit_logs.*, u.employee_no AS actor_employee_no
        FROM audit_logs LEFT JOIN users u ON u.id = audit_logs.actor_id
        ${recentWhere} ORDER BY audit_logs.id DESC LIMIT 8`
-    )
-    .all(...(actorIds && actorIds.length ? actorIds : []))
-    .map(mapAudit);
+      )
+      .all(...(actorIds && actorIds.length ? actorIds : []))
+  ).map(mapAudit);
   // 外链总数保留全部历史记录；另按公开访问的同一规则计算当前有效数，
   // 已取消、已过期、下载次数耗尽或源文件已删除的外链均计入“不可用”。
   // 使用 LEFT JOIN，源节点即使被物理清理也不会让历史外链记录从总数中消失。
   const shareNow = now();
-  const shareStats = db
+  const shareStats = await db
     .prepare(
       `SELECT COUNT(*) AS total,
               COALESCE(SUM(CASE WHEN s.status = 'active' AND n.id IS NOT NULL
                 AND n.deleted_at IS NULL
+                AND COALESCE(s.approval_status, 'approved') = 'approved'
                 AND (s.expire_at IS NULL OR s.expire_at > ?)
                 AND (s.max_downloads IS NULL OR s.download_count < s.max_downloads)
                 THEN 1 ELSE 0 END), 0) AS active
@@ -177,12 +183,13 @@ router.get('/stats', (req, res) => {
   // 部门存储配额汇总：仅 R2 需要，统计本部门成员的配额总和与已用空间
   let deptStorage = null;
   if (isR2) {
-    const members = db
+    const members = await db
       .prepare(
         `SELECT u.id, u.employee_no, u.display_name, u.status, u.role,
                 g.name AS group_name, g.quota_bytes,
                 (SELECT COALESCE(SUM(size), 0) FROM nodes n
-                  WHERE n.owner_id = u.id AND n.type = 'file' AND n.deleted_at IS NULL) AS used_bytes
+                  WHERE n.owner_id = u.id AND n.type = 'file' AND n.deleted_at IS NULL
+                    AND COALESCE(n.space, 'normal') = 'normal') AS used_bytes
          FROM users u JOIN groups g ON g.id = u.group_id
          WHERE COALESCE(u.department, '') = ?
          ORDER BY u.employee_no, u.id`
@@ -220,15 +227,15 @@ router.get('/stats', (req, res) => {
     shares: shareStats.total,
     shareStats,
     settings: {
-      recycleRetentionDays: settingInt('recycle_retention_days', 30),
-      shareDefaultExpireDays: settingInt('share_default_expire_days', 7),
-      shareMaxExpireDays: settingInt('share_max_expire_days', 30),
+      recycleRetentionDays: await settingInt('recycle_retention_days', 30),
+      shareDefaultExpireDays: await settingInt('share_default_expire_days', 7),
+      shareMaxExpireDays: await settingInt('share_max_expire_days', 30),
     },
   });
-});
+}));
 
 /* ---------------- 用户 ---------------- */
-router.get('/users', (req, res) => {
+router.get('/users', ah(async (req, res) => {
   const where = [];
   const params = [];
   const dept = scopedDepartment(req);
@@ -255,63 +262,82 @@ router.get('/users', (req, res) => {
     params.push(req.query.status);
   }
   const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
-  const rows = db
+  const rows = await db
     .prepare(
       `SELECT u.*, g.name AS group_name, g.quota_bytes, c.name AS company_name,
-              (SELECT COALESCE(SUM(size), 0) FROM nodes n WHERE n.owner_id = u.id AND n.type = 'file' AND n.deleted_at IS NULL) AS used_bytes
+              (SELECT COALESCE(SUM(size), 0) FROM nodes n WHERE n.owner_id = u.id AND n.type = 'file' AND n.deleted_at IS NULL AND COALESCE(n.space, 'normal') = 'normal') AS used_bytes,
+              (SELECT COALESCE(SUM(size), 0) FROM nodes n WHERE n.owner_id = u.id AND n.type = 'file' AND n.deleted_at IS NULL AND n.space = 'personal') AS personal_used_bytes
        FROM users u
        JOIN groups g ON g.id = u.group_id
        LEFT JOIN companies c ON c.id = u.company_id
        ${clause} ORDER BY u.employee_no, u.id`
     )
     .all(...params);
-  // 部门仅从 departments 表选择，避免手工录入产生脏数据
-  const departments = db.prepare('SELECT name FROM departments ORDER BY name').all().map((r) => r.name);
+  // 部门仅从 departments 表选择，避免手工录入产生脏数据；带出所属公司供前端做公司-部门联动
+  const departments = (
+    await db.prepare('SELECT name, company_id FROM departments ORDER BY name').all()
+  ).map((r) => ({ name: r.name, companyId: r.company_id }));
   // 公司列表供新建/编辑用户时下拉选择（仅可选择，不允许手工录入）
-  const companies = db
+  const companies = await db
     .prepare(
       `SELECT c.id, c.name, (SELECT COUNT(*) FROM users u WHERE u.company_id = c.id) AS members
        FROM companies c ORDER BY c.id`
     )
     .all();
   res.json({ items: rows.map(serializeUser), departments, companies });
-});
+}));
 
-router.post('/users', (req, res) => {
+router.post('/users', ah(async (req, res) => {
   // 登录账号（用户名）即工号：不再单独要求输入用户名，创建时以工号作为 username
   const { displayName, password, role = 'R3', groupId, department, companyId } = req.body || {};
   // 公司仅允许从已有主体中选择：R1 必须选择，R2 锁定为本人所属公司
   let finalCompanyId = toInt(companyId);
   if (req.user.role === 'R2') {
     finalCompanyId = req.user.company_id;
-  } else if (!finalCompanyId || !db.prepare('SELECT id FROM companies WHERE id = ?').get(finalCompanyId)) {
+  } else if (!finalCompanyId || !(await db.prepare('SELECT id FROM companies WHERE id = ?').get(finalCompanyId))) {
     return res.status(400).json({ code: 'INVALID_COMPANY', message: '请选择公司' });
   }
-  const requestedGroup = db.prepare('SELECT * FROM groups WHERE id = ?').get(toInt(groupId));
+  const requestedGroup = await db.prepare('SELECT * FROM groups WHERE id = ?').get(toInt(groupId));
   // R2 只能在本人所属用户组内创建账号，避免越权选择高配额/高权限组
   const group =
     req.user.role === 'R2'
-      ? db.prepare('SELECT * FROM groups WHERE id = ?').get(req.user.group_id)
+      ? await db.prepare('SELECT * FROM groups WHERE id = ?').get(req.user.group_id)
       : requestedGroup;
   if (!group) return res.status(400).json({ code: 'INVALID_GROUP', message: '请选择用户组' });
-  // R2 新建账号时强制降级为 R3 并锁定本部门，防止其创建同级/更高权限账号
+  // R2 可在本部门内为员工选择角色，但只能分配普通员工/外部协作者，不能创建管理员
   let finalRole = role;
   let finalDept = department || null;
   if (req.user.role === 'R2') {
-    finalRole = 'R3';
+    if (!['R3', 'R4'].includes(finalRole)) {
+      return res.status(400).json({ code: 'INVALID_ROLE', message: '部门管理员仅可分配普通员工或外部协作者角色' });
+    }
     finalDept = req.user.department;
   }
   if (!['R1', 'R2', 'R3', 'R4'].includes(finalRole)) {
     return res.status(400).json({ code: 'INVALID_ROLE', message: '角色不合法' });
   }
-  // 部门仅支持从 departments 表选择，防止手工录入脏数据
-  if (finalDept && !db.prepare('SELECT id FROM departments WHERE name = ?').get(finalDept)) {
-    return res.status(400).json({ code: 'INVALID_DEPARTMENT', message: '请选择有效的部门' });
+  // 部门仅支持从 departments 表选择，且必须隶属于所选公司，防止跨公司挂部门
+  if (finalDept) {
+    const dept = await db
+      .prepare('SELECT id FROM departments WHERE name = ? AND (company_id IS NULL OR company_id = ?)')
+      .get(finalDept, finalCompanyId);
+    if (!dept) {
+      return res.status(400).json({ code: 'INVALID_DEPARTMENT', message: '请选择该公司下的有效部门' });
+    }
+  }
+  // 个人空间由管理员在新建用户时分配：默认分配 5GB，0 表示不分配；分配后自动创建「个人空间」根目录
+  const personalQuotaRaw = req.body?.personalQuotaGb;
+  const personalQuotaGb =
+    personalQuotaRaw === undefined || personalQuotaRaw === null || personalQuotaRaw === ''
+      ? 5
+      : Number(personalQuotaRaw);
+  if (!Number.isFinite(personalQuotaGb) || personalQuotaGb < 0 || personalQuotaGb > 1024) {
+    return res.status(400).json({ code: 'INVALID_PERSONAL_QUOTA', message: '个人空间容量需为 0-1024 GB' });
   }
   // 工号在插入前原子生成：5 位全局递增，创建后不可修改，同时作为登录用户名
-  const employeeNo = nextEmployeeNo();
+  const employeeNo = await nextEmployeeNo();
   const username = employeeNo;
-  const result = db
+  const result = await db
     .prepare(
       `INSERT INTO users (username, password_hash, display_name, role, group_id, company_id, department, employee_no, status, must_change_password, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?)`
@@ -327,28 +353,39 @@ router.post('/users', (req, res) => {
       employeeNo,
       now()
     );
-  const created = db
+  const newUserId = Number(result.lastInsertRowid);
+  // 分配个人空间：更新配额并创建仅本人可见的「个人空间」根目录；系统管理员（R1）无「我的文件」入口，不分配
+  const personalBytes = finalRole === 'R1' ? 0 : Math.round(personalQuotaGb * GB);
+  if (personalBytes > 0) await createPersonalSpace(newUserId, personalBytes);
+  const created = await db
     .prepare(
-      `SELECT u.*, g.name AS group_name, g.quota_bytes, c.name AS company_name, 0 AS used_bytes
+      `SELECT u.*, g.name AS group_name, g.quota_bytes, c.name AS company_name, 0 AS used_bytes, 0 AS personal_used_bytes
        FROM users u
        JOIN groups g ON g.id = u.group_id
        LEFT JOIN companies c ON c.id = u.company_id
        WHERE u.id = ?`
     )
-    .get(Number(result.lastInsertRowid));
-  audit(
+    .get(newUserId);
+  await audit(
     req.user,
     'user.create',
     'user',
     created.id,
-    { username, employeeNo, department: finalDept, role: finalRole, companyId: finalCompanyId },
+    {
+      username,
+      employeeNo,
+      department: finalDept,
+      role: finalRole,
+      companyId: finalCompanyId,
+      personalQuotaGb,
+    },
     clientIp(req)
   );
   res.status(201).json(serializeUser(created));
-});
+}));
 
-router.patch('/users/:id', (req, res) => {
-  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(toInt(req.params.id));
+router.patch('/users/:id', ah(async (req, res) => {
+  const target = await db.prepare('SELECT * FROM users WHERE id = ?').get(toInt(req.params.id));
   if (!target) return res.status(404).json({ code: 'NOT_FOUND', message: '用户不存在' });
   if (!canTouch(req, target)) {
     return res.status(403).json({ code: 'FORBIDDEN', message: '无权操作该用户' });
@@ -365,7 +402,7 @@ router.patch('/users/:id', (req, res) => {
     params.push(status);
     // 冻结时递增令牌版本，解冻后旧令牌也不可复用
     if (status === 'frozen') updates.push('token_version = token_version + 1');
-    audit(req.user, status === 'frozen' ? 'user.freeze' : 'user.unfreeze', 'user', target.id, {
+    await audit(req.user, status === 'frozen' ? 'user.freeze' : 'user.unfreeze', 'user', target.id, {
       username: target.username,
     }, clientIp(req));
   }
@@ -375,14 +412,19 @@ router.patch('/users/:id', (req, res) => {
   }
   // 仅 R1 可调整用户组/角色/部门；R2 只能改本部门 R3 的状态与显示名
   if (groupId !== undefined && req.user.role === 'R1') {
-    const group = db.prepare('SELECT id FROM groups WHERE id = ?').get(toInt(groupId));
+    const group = await db.prepare('SELECT id FROM groups WHERE id = ?').get(toInt(groupId));
     if (!group) return res.status(400).json({ code: 'INVALID_GROUP', message: '用户组不存在' });
     updates.push('group_id = ?');
     params.push(group.id);
   }
-  if (role !== undefined && req.user.role === 'R1') {
-    if (!['R1', 'R2', 'R3', 'R4'].includes(role)) {
-      return res.status(400).json({ code: 'INVALID_ROLE', message: '角色不合法' });
+  // 角色调整：R1 可设全部角色；R2 可在本部门内把员工调整为普通员工/外部协作者
+  if (role !== undefined && (req.user.role === 'R1' || req.user.role === 'R2')) {
+    const allowedRoles = req.user.role === 'R1' ? ['R1', 'R2', 'R3', 'R4'] : ['R3', 'R4'];
+    if (!allowedRoles.includes(role)) {
+      return res.status(400).json({
+        code: 'INVALID_ROLE',
+        message: req.user.role === 'R1' ? '角色不合法' : '部门管理员仅可分配普通员工或外部协作者角色',
+      });
     }
     if (target.id === req.user.id && role !== 'R1') {
       return res.status(400).json({ code: 'SELF_DEMOTE', message: '不能降低自己的角色' });
@@ -391,19 +433,33 @@ router.patch('/users/:id', (req, res) => {
     updates.push('role = ?');
     params.push(role);
   }
+  // 目标公司：本次提交若带公司则以新公司校验部门归属，否则按用户当前公司
+  const nextCompanyId =
+    companyId !== undefined && req.user.role === 'R1' ? toInt(companyId) : target.company_id;
   if (department !== undefined && req.user.role === 'R1') {
     const dept = String(department).trim();
-    // 清空部门允许置空；非空值必须是 departments 表中的有效部门
-    if (dept && !db.prepare('SELECT id FROM departments WHERE name = ?').get(dept)) {
-      return res.status(400).json({ code: 'INVALID_DEPARTMENT', message: '请选择有效的部门' });
+    // 清空部门允许置空；非空值必须是该公司下的有效部门
+    if (
+      dept &&
+      !(await db
+        .prepare('SELECT id FROM departments WHERE name = ? AND (company_id IS NULL OR company_id = ?)')
+        .get(dept, nextCompanyId))
+    ) {
+      return res.status(400).json({ code: 'INVALID_DEPARTMENT', message: '请选择该公司下的有效部门' });
     }
     updates.push('department = ?');
     params.push(dept || null);
+  } else if (companyId !== undefined && req.user.role === 'R1' && target.department) {
+    // 仅调整公司时，若原部门不属于新公司则清空，避免出现跨公司的部门归属
+    const dept = await db
+      .prepare('SELECT id FROM departments WHERE name = ? AND (company_id IS NULL OR company_id = ?)')
+      .get(target.department, nextCompanyId);
+    if (!dept) updates.push('department = NULL');
   }
   // 公司仅 R1 可改，且必须从已有主体选择；工号（employee_no）不在此处处理，保证不可修改
   if (companyId !== undefined && req.user.role === 'R1') {
     const cid = toInt(companyId);
-    if (!cid || !db.prepare('SELECT id FROM companies WHERE id = ?').get(cid)) {
+    if (!cid || !(await db.prepare('SELECT id FROM companies WHERE id = ?').get(cid))) {
       return res.status(400).json({ code: 'INVALID_COMPANY', message: '公司不存在' });
     }
     updates.push('company_id = ?');
@@ -411,12 +467,13 @@ router.patch('/users/:id', (req, res) => {
   }
   if (!updates.length) return res.json({ ok: true });
   params.push(target.id);
-  db.prepare(`UPDATE users SET ${updates.join(', ')} WHERE id = ?`).run(...params);
-  audit(req.user, 'user.update', 'user', target.id, { changes: req.body }, clientIp(req));
-  const row = db
+  await db.prepare(`UPDATE users SET ${updates.join(', ')} WHERE id = ?`).run(...params);
+  await audit(req.user, 'user.update', 'user', target.id, { changes: req.body }, clientIp(req));
+  const row = await db
     .prepare(
       `SELECT u.*, g.name AS group_name, g.quota_bytes, c.name AS company_name,
-        (SELECT COALESCE(SUM(size), 0) FROM nodes n WHERE n.owner_id = u.id AND n.type = 'file' AND n.deleted_at IS NULL) AS used_bytes
+        (SELECT COALESCE(SUM(size), 0) FROM nodes n WHERE n.owner_id = u.id AND n.type = 'file' AND n.deleted_at IS NULL AND COALESCE(n.space, 'normal') = 'normal') AS used_bytes,
+        (SELECT COALESCE(SUM(size), 0) FROM nodes n WHERE n.owner_id = u.id AND n.type = 'file' AND n.deleted_at IS NULL AND n.space = 'personal') AS personal_used_bytes
        FROM users u
        JOIN groups g ON g.id = u.group_id
        LEFT JOIN companies c ON c.id = u.company_id
@@ -424,32 +481,79 @@ router.patch('/users/:id', (req, res) => {
     )
     .get(target.id);
   res.json(serializeUser(row));
-});
+}));
 
-router.post('/users/:id/reset-password', (req, res) => {
-  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(toInt(req.params.id));
+// 个人空间追加分配：在原配额基础上累加；未分配的用户首次追加时自动创建「个人空间」根目录
+router.post('/users/:id/personal-quota', ah(async (req, res) => {
+  const target = await db.prepare('SELECT * FROM users WHERE id = ?').get(toInt(req.params.id));
+  if (!target) return res.status(404).json({ code: 'NOT_FOUND', message: '用户不存在' });
+  if (!canTouch(req, target)) {
+    return res.status(403).json({ code: 'FORBIDDEN', message: '无权操作该用户' });
+  }
+  // 系统管理员无「我的文件」入口，不使用个人空间
+  if (target.role === 'R1') {
+    return res.status(400).json({ code: 'PERSONAL_NOT_APPLICABLE', message: '系统管理员不使用个人空间，无需分配' });
+  }
+  const addGb = Number(req.body?.addGb);
+  if (!Number.isFinite(addGb) || addGb <= 0 || addGb > 1024) {
+    return res.status(400).json({ code: 'INVALID_PERSONAL_QUOTA', message: '追加容量需为 1-1024 GB' });
+  }
+  const currentBytes = target.personal_quota_bytes || 0;
+  const totalBytes = currentBytes + Math.round(addGb * GB);
+  if (totalBytes > 1024 * GB) {
+    return res.status(400).json({ code: 'INVALID_PERSONAL_QUOTA', message: '个人空间总配额不能超过 1024GB' });
+  }
+  // 已有个人空间根目录时仅更新配额，避免重复创建根节点
+  const root = await db
+    .prepare("SELECT id FROM nodes WHERE owner_id = ? AND space = 'personal' AND parent_id IS NULL AND deleted_at IS NULL")
+    .get(target.id);
+  if (root) {
+    await db.prepare('UPDATE users SET personal_quota_bytes = ? WHERE id = ?').run(totalBytes, target.id);
+  } else {
+    await createPersonalSpace(target.id, totalBytes);
+  }
+  await audit(req.user, 'user.personal_quota', 'user', target.id, {
+    addGb,
+    totalGb: Math.round(totalBytes / GB),
+  }, clientIp(req));
+  const row = await db
+    .prepare(
+      `SELECT u.*, g.name AS group_name, g.quota_bytes, c.name AS company_name,
+        (SELECT COALESCE(SUM(size), 0) FROM nodes n WHERE n.owner_id = u.id AND n.type = 'file' AND n.deleted_at IS NULL AND COALESCE(n.space, 'normal') = 'normal') AS used_bytes,
+        (SELECT COALESCE(SUM(size), 0) FROM nodes n WHERE n.owner_id = u.id AND n.type = 'file' AND n.deleted_at IS NULL AND n.space = 'personal') AS personal_used_bytes
+       FROM users u
+       JOIN groups g ON g.id = u.group_id
+       LEFT JOIN companies c ON c.id = u.company_id
+       WHERE u.id = ?`
+    )
+    .get(target.id);
+  res.json(serializeUser(row));
+}));
+
+router.post('/users/:id/reset-password', ah(async (req, res) => {
+  const target = await db.prepare('SELECT * FROM users WHERE id = ?').get(toInt(req.params.id));
   if (!target) return res.status(404).json({ code: 'NOT_FOUND', message: '用户不存在' });
   if (!canTouch(req, target)) {
     return res.status(403).json({ code: 'FORBIDDEN', message: '无权操作该用户' });
   }
   const temp = 'User@123';
   // 重置后强制首次登录改密，并吊销该用户所有旧令牌
-  db.prepare(
+  await db.prepare(
     'UPDATE users SET password_hash = ?, must_change_password = 1, token_version = token_version + 1 WHERE id = ?'
   ).run(hashPassword(temp), target.id);
-  audit(req.user, 'user.reset_password', 'user', target.id, { username: target.username }, clientIp(req));
+  await audit(req.user, 'user.reset_password', 'user', target.id, { username: target.username }, clientIp(req));
   res.json({ ok: true, tempPassword: temp });
-});
+}));
 
 // 预览下一个工号（不占用），供新建用户表单展示；保存时由 POST 原子生成
-router.get('/users/next-employee-no', (req, res) => {
-  res.json({ employeeNo: peekEmployeeNo() });
-});
+router.get('/users/next-employee-no', ah(async (req, res) => {
+  res.json({ employeeNo: await peekEmployeeNo() });
+}));
 
 /* ---------------- 公司 ---------------- */
 // 公司列表对 R1/R2 开放（R2 新建用户时需要下拉选项）；增删仅 R1
-router.get('/companies', (req, res) => {
-  const rows = db
+router.get('/companies', ah(async (req, res) => {
+  const rows = await db
     .prepare(
       `SELECT c.id, c.name, c.created_at,
               (SELECT COUNT(*) FROM users u WHERE u.company_id = c.id) AS members
@@ -457,111 +561,153 @@ router.get('/companies', (req, res) => {
     )
     .all();
   res.json({ items: rows });
-});
+}));
 
-router.post('/companies', requireRole('R1'), (req, res) => {
+router.post('/companies', requireRole('R1'), ah(async (req, res) => {
   const name = String(req.body?.name || '').trim();
   if (!name) return res.status(400).json({ code: 'INVALID_NAME', message: '公司名称不能为空' });
   try {
-    const result = db.prepare('INSERT INTO companies (name, created_at) VALUES (?, ?)').run(name, now());
-    audit(req.user, 'company.create', 'company', Number(result.lastInsertRowid), { name }, clientIp(req));
+    const result = await db.prepare('INSERT INTO companies (name, created_at) VALUES (?, ?)').run(name, now());
+    await audit(req.user, 'company.create', 'company', Number(result.lastInsertRowid), { name }, clientIp(req));
     res.status(201).json({ ok: true, id: Number(result.lastInsertRowid) });
   } catch {
     return res.status(409).json({ code: 'NAME_EXISTS', message: '公司名称已存在' });
   }
-});
+}));
 
-router.put('/companies/:id', requireRole('R1'), (req, res) => {
+router.put('/companies/:id', requireRole('R1'), ah(async (req, res) => {
   const id = toInt(req.params.id);
   const name = String(req.body?.name || '').trim();
   if (!name) return res.status(400).json({ code: 'INVALID_NAME', message: '公司名称不能为空' });
-  const company = db.prepare('SELECT * FROM companies WHERE id = ?').get(id);
+  const company = await db.prepare('SELECT * FROM companies WHERE id = ?').get(id);
   if (!company) return res.status(404).json({ code: 'NOT_FOUND', message: '公司不存在' });
   try {
-    db.prepare('UPDATE companies SET name = ? WHERE id = ?').run(name, id);
-    audit(req.user, 'company.update', 'company', id, { from: company.name, to: name }, clientIp(req));
+    await db.prepare('UPDATE companies SET name = ? WHERE id = ?').run(name, id);
+    await audit(req.user, 'company.update', 'company', id, { from: company.name, to: name }, clientIp(req));
     res.json({ ok: true });
   } catch {
     return res.status(409).json({ code: 'NAME_EXISTS', message: '公司名称已存在' });
   }
-});
+}));
 
-router.delete('/companies/:id', requireRole('R1'), (req, res) => {
+router.delete('/companies/:id', requireRole('R1'), ah(async (req, res) => {
   const id = toInt(req.params.id);
-  const members = db.prepare('SELECT COUNT(*) AS c FROM users WHERE company_id = ?').get(id).c;
+  const members = (await db.prepare('SELECT COUNT(*) AS c FROM users WHERE company_id = ?').get(id)).c;
   if (members > 0) {
     return res.status(409).json({ code: 'COMPANY_IN_USE', message: '该公司下仍有员工，无法删除' });
   }
-  const result = db.prepare('DELETE FROM companies WHERE id = ?').run(id);
+  // 公司下仍有部门时不允许删除，避免部门失去归属
+  const depts = (await db.prepare('SELECT COUNT(*) AS c FROM departments WHERE company_id = ?').get(id)).c;
+  if (depts > 0) {
+    return res.status(409).json({ code: 'COMPANY_HAS_DEPARTMENTS', message: '该公司下仍有部门，请先删除部门' });
+  }
+  const result = await db.prepare('DELETE FROM companies WHERE id = ?').run(id);
   if (!result.changes) return res.status(404).json({ code: 'NOT_FOUND', message: '公司不存在' });
-  audit(req.user, 'company.delete', 'company', id, {}, clientIp(req));
+  await audit(req.user, 'company.delete', 'company', id, {}, clientIp(req));
   res.json({ ok: true });
-});
+}));
 
 /* ---------------- 部门 ---------------- */
-router.get('/departments', (req, res) => {
-  const rows = db
+router.get('/departments', ah(async (req, res) => {
+  const companyId = toInt(req.query.companyId);
+  const rows = await db
     .prepare(
-      `SELECT d.id, d.name, d.created_at,
+      `SELECT d.id, d.name, d.company_id, d.created_at, c.name AS company_name,
               (SELECT COUNT(*) FROM users u WHERE u.department = d.name) AS members
-       FROM departments d ORDER BY d.name`
+       FROM departments d LEFT JOIN companies c ON c.id = d.company_id
+       ${companyId ? 'WHERE d.company_id = ?' : ''}
+       ORDER BY c.id, d.name`
     )
-    .all();
-  res.json({ items: rows });
-});
+    .all(...(companyId ? [companyId] : []));
+  res.json({
+    items: rows.map((d) => ({
+      id: d.id,
+      name: d.name,
+      companyId: d.company_id,
+      companyName: d.company_name || '',
+      members: d.members,
+      createdAt: d.created_at,
+    })),
+  });
+}));
 
-router.post('/departments', requireRole('R1'), (req, res) => {
+router.post('/departments', requireRole('R1'), ah(async (req, res) => {
   const name = String(req.body?.name || '').trim();
+  const companyId = toInt(req.body?.companyId);
   if (!name) return res.status(400).json({ code: 'INVALID_NAME', message: '部门名称不能为空' });
+  // 部门必须归属于某个已存在的公司，避免出现无归属的孤立部门
+  if (!companyId || !(await db.prepare('SELECT id FROM companies WHERE id = ?').get(companyId))) {
+    return res.status(400).json({ code: 'INVALID_COMPANY', message: '请选择所属公司' });
+  }
   try {
-    const result = db.prepare('INSERT INTO departments (name, created_at) VALUES (?, ?)').run(name, now());
-    audit(req.user, 'department.create', 'department', Number(result.lastInsertRowid), { name }, clientIp(req));
+    const result = await db
+      .prepare('INSERT INTO departments (name, company_id, created_at) VALUES (?, ?, ?)')
+      .run(name, companyId, now());
+    await audit(
+      req.user,
+      'department.create',
+      'department',
+      Number(result.lastInsertRowid),
+      { name, companyId },
+      clientIp(req)
+    );
     res.status(201).json({ ok: true, id: Number(result.lastInsertRowid) });
   } catch {
     return res.status(409).json({ code: 'NAME_EXISTS', message: '部门名称已存在' });
   }
-});
+}));
 
-router.put('/departments/:id', requireRole('R1'), (req, res) => {
+router.put('/departments/:id', requireRole('R1'), ah(async (req, res) => {
   const id = toInt(req.params.id);
   const name = String(req.body?.name || '').trim();
+  const companyId = toInt(req.body?.companyId);
   if (!name) return res.status(400).json({ code: 'INVALID_NAME', message: '部门名称不能为空' });
-  const dept = db.prepare('SELECT * FROM departments WHERE id = ?').get(id);
+  const dept = await db.prepare('SELECT * FROM departments WHERE id = ?').get(id);
   if (!dept) return res.status(404).json({ code: 'NOT_FOUND', message: '部门不存在' });
+  const finalCompanyId = companyId || dept.company_id;
+  if (!finalCompanyId || !(await db.prepare('SELECT id FROM companies WHERE id = ?').get(finalCompanyId))) {
+    return res.status(400).json({ code: 'INVALID_COMPANY', message: '请选择所属公司' });
+  }
   try {
-    // 部门名同时冗余在 users.department，重命名需同步更新下属用户，保持“按名称联表”一致
-    db.exec('BEGIN');
-    db.prepare('UPDATE departments SET name = ? WHERE id = ?').run(name, id);
-    db.prepare('UPDATE users SET department = ? WHERE department = ?').run(name, dept.name);
-    db.exec('COMMIT');
-    audit(req.user, 'department.update', 'department', id, { from: dept.name, to: name }, clientIp(req));
+    // 部门名与所属公司同时冗余在 users 表，改名/换公司需同步更新下属成员，保持按名称联表一致
+    await db.tx(async () => {
+      await db.prepare('UPDATE departments SET name = ?, company_id = ? WHERE id = ?').run(name, finalCompanyId, id);
+      await db.prepare('UPDATE users SET department = ?, company_id = ? WHERE department = ?').run(
+        name,
+        finalCompanyId,
+        dept.name
+      );
+    });
+    await audit(
+      req.user,
+      'department.update',
+      'department',
+      id,
+      { from: dept.name, to: name, companyId: finalCompanyId },
+      clientIp(req)
+    );
     res.json({ ok: true });
   } catch {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      /* ignore */
-    }
     return res.status(409).json({ code: 'NAME_EXISTS', message: '部门名称已存在' });
   }
-});
+}));
 
-router.delete('/departments/:id', requireRole('R1'), (req, res) => {
+router.delete('/departments/:id', requireRole('R1'), ah(async (req, res) => {
   const id = toInt(req.params.id);
-  const dept = db.prepare('SELECT * FROM departments WHERE id = ?').get(id);
+  const dept = await db.prepare('SELECT * FROM departments WHERE id = ?').get(id);
   if (!dept) return res.status(404).json({ code: 'NOT_FOUND', message: '部门不存在' });
-  const members = db.prepare('SELECT COUNT(*) AS c FROM users WHERE department = ?').get(dept.name).c;
+  const members = (await db.prepare('SELECT COUNT(*) AS c FROM users WHERE department = ?').get(dept.name)).c;
   if (members > 0) {
     return res.status(409).json({ code: 'DEPARTMENT_IN_USE', message: '该部门下仍有员工，无法删除' });
   }
-  db.prepare('DELETE FROM departments WHERE id = ?').run(id);
-  audit(req.user, 'department.delete', 'department', id, { name: dept.name }, clientIp(req));
+  await db.prepare('DELETE FROM departments WHERE id = ?').run(id);
+  await audit(req.user, 'department.delete', 'department', id, { name: dept.name }, clientIp(req));
   res.json({ ok: true });
-});
+}));
 
 /* ---------------- 用户组 ---------------- */
-router.get('/groups', (req, res) => {
-  const rows = db
+router.get('/groups', ah(async (req, res) => {
+  const rows = await db
     .prepare(
       `SELECT g.*, (SELECT COUNT(*) FROM users u WHERE u.group_id = g.id) AS members
        FROM groups g ORDER BY g.id`
@@ -573,60 +719,60 @@ router.get('/groups', (req, res) => {
       name: g.name,
       quotaBytes: g.quota_bytes,
       singleFileLimitBytes: g.single_file_limit_bytes,
-      allowExternalShare: !!g.allow_external_share,
-      allowWebdav: !!g.allow_webdav,
+      allowShare: !!g.allow_external_share,
+      allowDownload: !!g.allow_download,
       members: g.members,
       createdAt: g.created_at,
     })),
   });
-});
+}));
 
-router.post('/groups', requireRole('R1'), (req, res) => {
-  const { name, quotaGb, singleFileMb, allowExternalShare = true, allowWebdav = true } = req.body || {};
+router.post('/groups', requireRole('R1'), ah(async (req, res) => {
+  const { name, quotaGb, singleFileMb, allowShare = true, allowDownload = true } = req.body || {};
   const trimmed = String(name || '').trim();
   if (!trimmed) return res.status(400).json({ code: 'INVALID_NAME', message: '用户组名称必填' });
-  if (db.prepare('SELECT id FROM groups WHERE name = ?').get(trimmed)) {
+  if (await db.prepare('SELECT id FROM groups WHERE name = ?').get(trimmed)) {
     return res.status(409).json({ code: 'NAME_EXISTS', message: '用户组已存在' });
   }
-  const result = db
+  const result = await db
     .prepare(
-      `INSERT INTO groups (name, quota_bytes, single_file_limit_bytes, allow_external_share, allow_webdav, created_at)
+      `INSERT INTO groups (name, quota_bytes, single_file_limit_bytes, allow_external_share, allow_download, created_at)
        VALUES (?, ?, ?, ?, ?, ?)`
     )
     .run(
       trimmed,
       Math.max(1, Number(quotaGb) || 15) * GB,
       Math.max(1, Number(singleFileMb) || 2048) * 1024 * 1024,
-      allowExternalShare ? 1 : 0,
-      allowWebdav ? 1 : 0,
+      allowShare ? 1 : 0,
+      allowDownload ? 1 : 0,
       now()
     );
-  audit(req.user, 'group.create', 'group', Number(result.lastInsertRowid), { name: trimmed }, clientIp(req));
+  await audit(req.user, 'group.create', 'group', Number(result.lastInsertRowid), { name: trimmed }, clientIp(req));
   res.status(201).json({ ok: true, id: Number(result.lastInsertRowid) });
-});
+}));
 
-router.patch('/groups/:id', requireRole('R1'), (req, res) => {
-  const group = db.prepare('SELECT * FROM groups WHERE id = ?').get(toInt(req.params.id));
+router.patch('/groups/:id', requireRole('R1'), ah(async (req, res) => {
+  const group = await db.prepare('SELECT * FROM groups WHERE id = ?').get(toInt(req.params.id));
   if (!group) return res.status(404).json({ code: 'NOT_FOUND', message: '用户组不存在' });
-  const { name, quotaGb, singleFileMb, allowExternalShare, allowWebdav } = req.body || {};
-  db.prepare(
-    `UPDATE groups SET name = ?, quota_bytes = ?, single_file_limit_bytes = ?, allow_external_share = ?, allow_webdav = ?
+  const { name, quotaGb, singleFileMb, allowShare, allowDownload } = req.body || {};
+  await db.prepare(
+    `UPDATE groups SET name = ?, quota_bytes = ?, single_file_limit_bytes = ?, allow_external_share = ?, allow_download = ?
      WHERE id = ?`
   ).run(
     String(name || group.name).trim(),
     quotaGb !== undefined ? Math.max(1, Number(quotaGb)) * GB : group.quota_bytes,
     singleFileMb !== undefined ? Math.max(1, Number(singleFileMb)) * 1024 * 1024 : group.single_file_limit_bytes,
-    allowExternalShare !== undefined ? (allowExternalShare ? 1 : 0) : group.allow_external_share,
-    allowWebdav !== undefined ? (allowWebdav ? 1 : 0) : group.allow_webdav,
+    allowShare !== undefined ? (allowShare ? 1 : 0) : group.allow_external_share,
+    allowDownload !== undefined ? (allowDownload ? 1 : 0) : group.allow_download,
     group.id
   );
-  audit(req.user, 'group.update', 'group', group.id, { name: name || group.name }, clientIp(req));
+  await audit(req.user, 'group.update', 'group', group.id, { name: name || group.name }, clientIp(req));
   res.json({ ok: true });
-});
+}));
 
 /* ---------------- 存储策略 ---------------- */
-router.get('/policies', requireRole('R1'), (req, res) => {
-  const rows = db
+router.get('/policies', requireRole('R1'), ah(async (req, res) => {
+  const rows = await db
     .prepare(
       `SELECT p.*, COALESCE(SUM(o.size), 0) AS used_bytes, COUNT(o.hash) AS objects
        FROM storage_policies p LEFT JOIN objects o ON o.policy_id = p.id
@@ -661,7 +807,7 @@ router.get('/policies', requireRole('R1'), (req, res) => {
       };
     }),
   });
-});
+}));
 
 /** 合并请求参数与已有策略，生成 SMB 配置；密码只在传入新值时重新加密 */
 function resolveSmbConfig(input, existing = null) {
@@ -678,13 +824,13 @@ function invalidPolicy(res, err) {
   return res.status(400).json({ code: err.code || 'INVALID_POLICY', message: err.message });
 }
 
-router.post('/policies', requireRole('R1'), (req, res) => {
+router.post('/policies', requireRole('R1'), ah(async (req, res) => {
   const body = req.body || {};
   const trimmed = String(body.name || '').trim();
   if (!/^[a-zA-Z0-9_.-]{2,40}$/.test(trimmed)) {
     return res.status(400).json({ code: 'INVALID_NAME', message: '策略名称需为 2-40 位字母、数字或 _.-' });
   }
-  if (db.prepare('SELECT id FROM storage_policies WHERE name = ?').get(trimmed)) {
+  if (await db.prepare('SELECT id FROM storage_policies WHERE name = ?').get(trimmed)) {
     return res.status(409).json({ code: 'NAME_EXISTS', message: '策略名称已存在' });
   }
   const driver = body.driver === 'smb' ? 'smb' : 'local';
@@ -718,7 +864,7 @@ router.post('/policies', requireRole('R1'), (req, res) => {
     }
   }
 
-  const result = db
+  const result = await db
     .prepare(
       `INSERT INTO storage_policies
          (name, driver, root_path, access_base, capacity_bytes, is_default, status, created_at,
@@ -738,7 +884,7 @@ router.post('/policies', requireRole('R1'), (req, res) => {
       smb.username,
       smb.passwordEnc
     );
-  audit(
+  await audit(
     req.user,
     'policy.create',
     'policy',
@@ -747,12 +893,12 @@ router.post('/policies', requireRole('R1'), (req, res) => {
     clientIp(req)
   );
   res.status(201).json({ ok: true, id: Number(result.lastInsertRowid), rootPath: targetPath });
-});
+}));
 
 /** 连接测试：本地策略验证目录可写；SMB 策略验证会话、目录创建与读写 */
-router.post('/policies/test', requireRole('R1'), (req, res) => {
+router.post('/policies/test', requireRole('R1'), ah(async (req, res) => {
   const body = req.body || {};
-  const existing = body.id ? db.prepare('SELECT * FROM storage_policies WHERE id = ?').get(toInt(body.id)) : null;
+  const existing = body.id ? await db.prepare('SELECT * FROM storage_policies WHERE id = ?').get(toInt(body.id)) : null;
   const driver = body.driver ? (body.driver === 'smb' ? 'smb' : 'local') : existing?.driver || 'local';
   if (driver === 'smb') {
     try {
@@ -782,18 +928,18 @@ router.post('/policies/test', requireRole('R1'), (req, res) => {
   } catch {
     return res.status(400).json({ code: 'INVALID_PATH', message: '存储路径无法创建或不可写' });
   }
-});
+}));
 
 /** 编辑策略：允许改名称/容量/凭据；已有对象的策略禁止改变实际存储位置 */
-router.put('/policies/:id', requireRole('R1'), (req, res) => {
-  const policy = db.prepare('SELECT * FROM storage_policies WHERE id = ?').get(toInt(req.params.id));
+router.put('/policies/:id', requireRole('R1'), ah(async (req, res) => {
+  const policy = await db.prepare('SELECT * FROM storage_policies WHERE id = ?').get(toInt(req.params.id));
   if (!policy) return res.status(404).json({ code: 'NOT_FOUND', message: '存储策略不存在' });
   const body = req.body || {};
   const name = body.name !== undefined ? String(body.name).trim() : policy.name;
   if (!/^[a-zA-Z0-9_.-]{2,40}$/.test(name)) {
     return res.status(400).json({ code: 'INVALID_NAME', message: '策略名称需为 2-40 位字母、数字或 _.-' });
   }
-  if (db.prepare('SELECT id FROM storage_policies WHERE name = ? AND id <> ?').get(name, policy.id)) {
+  if (await db.prepare('SELECT id FROM storage_policies WHERE name = ? AND id <> ?').get(name, policy.id)) {
     return res.status(409).json({ code: 'NAME_EXISTS', message: '策略名称已存在' });
   }
 
@@ -826,7 +972,7 @@ router.put('/policies/:id', requireRole('R1'), (req, res) => {
   }
 
   // 已有对象时迁移存储位置会导致读不到旧对象，必须先迁移数据或新建策略
-  const objects = db.prepare('SELECT COUNT(*) AS c FROM objects WHERE policy_id = ?').get(policy.id).c;
+  const objects = (await db.prepare('SELECT COUNT(*) AS c FROM objects WHERE policy_id = ?').get(policy.id)).c;
   const targetChanged =
     driver !== policy.driver ||
     path.resolve(targetPath).toLowerCase() !== path.resolve(policy.root_path).toLowerCase();
@@ -860,7 +1006,7 @@ router.put('/policies/:id', requireRole('R1'), (req, res) => {
 
   const capacityBytes =
     body.capacityGb !== undefined ? Math.max(1, Number(body.capacityGb) || 1024) * GB : policy.capacity_bytes;
-  db.prepare(
+  await db.prepare(
     `UPDATE storage_policies
        SET name = ?, driver = ?, root_path = ?, access_base = ?, capacity_bytes = ?,
            smb_host = ?, smb_share = ?, smb_subpath = ?, smb_username = ?, smb_password_enc = ?
@@ -881,25 +1027,25 @@ router.put('/policies/:id', requireRole('R1'), (req, res) => {
   // 凭据或共享变化后清除会话缓存，下一次访问重新执行 net use
   resetSmbConnection(policy, testSmb);
   resetSmbConnection({ ...policy, driver, smb_host: smb.host, smb_share: smb.share }, testSmb);
-  audit(req.user, 'policy.update', 'policy', policy.id, { name, driver, path: targetPath }, clientIp(req));
+  await audit(req.user, 'policy.update', 'policy', policy.id, { name, driver, path: targetPath }, clientIp(req));
   res.json({ ok: true, rootPath: targetPath });
-});
+}));
 
-router.post('/policies/:id/default', requireRole('R1'), (req, res) => {
-  const policy = db.prepare('SELECT * FROM storage_policies WHERE id = ?').get(toInt(req.params.id));
+router.post('/policies/:id/default', requireRole('R1'), ah(async (req, res) => {
+  const policy = await db.prepare('SELECT * FROM storage_policies WHERE id = ?').get(toInt(req.params.id));
   if (!policy) return res.status(404).json({ code: 'NOT_FOUND', message: '存储策略不存在' });
   if (policy.status !== 'enabled') {
     return res.status(400).json({ code: 'POLICY_DISABLED', message: '已停用的策略不能设为默认' });
   }
   // 默认策略全局唯一：先清零再置 1；只影响新文件，存量文件仍留在原策略
-  db.prepare('UPDATE storage_policies SET is_default = 0').run();
-  db.prepare('UPDATE storage_policies SET is_default = 1 WHERE id = ?').run(policy.id);
-  audit(req.user, 'policy.default', 'policy', policy.id, { name: policy.name }, clientIp(req));
+  await db.prepare('UPDATE storage_policies SET is_default = 0').run();
+  await db.prepare('UPDATE storage_policies SET is_default = 1 WHERE id = ?').run(policy.id);
+  await audit(req.user, 'policy.default', 'policy', policy.id, { name: policy.name }, clientIp(req));
   res.json({ ok: true });
-});
+}));
 
-router.post('/policies/:id/status', requireRole('R1'), (req, res) => {
-  const policy = db.prepare('SELECT * FROM storage_policies WHERE id = ?').get(toInt(req.params.id));
+router.post('/policies/:id/status', requireRole('R1'), ah(async (req, res) => {
+  const policy = await db.prepare('SELECT * FROM storage_policies WHERE id = ?').get(toInt(req.params.id));
   if (!policy) return res.status(404).json({ code: 'NOT_FOUND', message: '存储策略不存在' });
   const status = req.body?.status;
   if (!['enabled', 'disabled'].includes(status)) {
@@ -910,15 +1056,15 @@ router.post('/policies/:id/status', requireRole('R1'), (req, res) => {
     if (policy.is_default) {
       return res.status(409).json({ code: 'DEFAULT_POLICY', message: '不能停用默认策略，请先切换默认策略' });
     }
-    const used = db.prepare('SELECT COUNT(*) AS c FROM objects WHERE policy_id = ?').get(policy.id).c;
+    const used = (await db.prepare('SELECT COUNT(*) AS c FROM objects WHERE policy_id = ?').get(policy.id)).c;
     if (used > 0) {
       return res.status(409).json({ code: 'POLICY_NOT_EMPTY', message: '策略下仍有文件，禁止停用' });
     }
   }
-  db.prepare('UPDATE storage_policies SET status = ? WHERE id = ?').run(status, policy.id);
-  audit(req.user, status === 'disabled' ? 'policy.disable' : 'policy.enable', 'policy', policy.id, { name: policy.name }, clientIp(req));
+  await db.prepare('UPDATE storage_policies SET status = ? WHERE id = ?').run(status, policy.id);
+  await audit(req.user, status === 'disabled' ? 'policy.disable' : 'policy.enable', 'policy', policy.id, { name: policy.name }, clientIp(req));
   res.json({ ok: true });
-});
+}));
 
 /* ---------------- 审计 ---------------- */
 function mapAudit(a) {
@@ -943,26 +1089,26 @@ function mapAudit(a) {
   };
 }
 
-router.get('/audit', (req, res) => {
-  const result = queryAudit({
+router.get('/audit', ah(async (req, res) => {
+  const result = await queryAudit({
     from: req.query.from,
     to: req.query.to,
     action: req.query.action,
     actor: req.query.actor,
-    actorIds: scopedActorIds(req),
+    actorIds: await scopedActorIds(req),
     page: req.query.page,
     pageSize: req.query.pageSize,
   });
   res.json({ ...result, items: result.items.map(mapAudit) });
-});
+}));
 
-router.get('/audit/export', (req, res) => {
-  const rows = auditAll({
+router.get('/audit/export', ah(async (req, res) => {
+  const rows = await auditAll({
     from: req.query.from,
     to: req.query.to,
     action: req.query.action,
     actor: req.query.actor,
-    actorIds: scopedActorIds(req),
+    actorIds: await scopedActorIds(req),
   });
   const header = ['时间', '操作人', '工号', '动作', '对象类型', '对象ID', '详情', 'IP'];
   const lines = [header.map(escapeCsv).join(',')];
@@ -977,17 +1123,17 @@ router.get('/audit/export', (req, res) => {
   res.setHeader('Content-Disposition', `attachment; filename="audit-${Date.now()}.csv"`);
   // 带 UTF-8 BOM，保证 Excel 打开中文不乱码
   res.send('\uFEFF' + lines.join('\r\n'));
-});
+}));
 
 /* ---------------- 设置 ---------------- */
-router.get('/settings', requireRole('R1'), (req, res) => {
-  const rows = db.prepare('SELECT * FROM settings').all();
+router.get('/settings', requireRole('R1'), ah(async (req, res) => {
+  const rows = await db.prepare('SELECT * FROM settings').all();
   const map = {};
   for (const row of rows) map[row.key] = row.value;
   res.json(map);
-});
+}));
 
-router.put('/settings', requireRole('R1'), (req, res) => {
+router.put('/settings', requireRole('R1'), ah(async (req, res) => {
   // 白名单写入，禁止通过设置接口注入任意配置项
   const allowed = [
     'share_default_expire_days',
@@ -997,14 +1143,14 @@ router.put('/settings', requireRole('R1'), (req, res) => {
   ];
   for (const key of allowed) {
     if (req.body[key] !== undefined) {
-      db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(
+      await db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(
         key,
         String(req.body[key])
       );
     }
   }
-  audit(req.user, 'settings.update', 'settings', null, req.body, clientIp(req));
+  await audit(req.user, 'settings.update', 'settings', null, req.body, clientIp(req));
   res.json({ ok: true });
-});
+}));
 
 export default router;

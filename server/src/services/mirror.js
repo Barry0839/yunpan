@@ -26,16 +26,16 @@ export function safeSegment(raw) {
  * 向上收集父目录名称（不含当前节点），用于拼接物理路径。
  * guard 防止历史脏数据形成环时无限循环。
  */
-function ancestorsOf(node) {
+async function ancestorsOf(node) {
   const chain = [];
   let current = node.parent_id
-    ? db.prepare('SELECT id, parent_id, name FROM nodes WHERE id = ?').get(node.parent_id)
+    ? await db.prepare('SELECT id, parent_id, name FROM nodes WHERE id = ?').get(node.parent_id)
     : null;
   let guard = 0;
   while (current && guard < 64) {
     chain.unshift(current.name);
     current = current.parent_id
-      ? db.prepare('SELECT id, parent_id, name FROM nodes WHERE id = ?').get(current.parent_id)
+      ? await db.prepare('SELECT id, parent_id, name FROM nodes WHERE id = ?').get(current.parent_id)
       : null;
     guard += 1;
   }
@@ -47,25 +47,25 @@ function ancestorsOf(node) {
  * 用户个人文件夹统一以工号命名（不再用中文拼音用户名），避免重名并便于核对。
  * 工号缺失时回退到 u{id}，保证路径可用。
  */
-export function segmentsForNode(node) {
-  const owner = db.prepare('SELECT employee_no FROM users WHERE id = ?').get(node.owner_id);
+export async function segmentsForNode(node) {
+  const owner = await db.prepare('SELECT employee_no FROM users WHERE id = ?').get(node.owner_id);
   const name = safeSegment(owner && owner.employee_no ? owner.employee_no : `u${node.owner_id}`);
-  return [name, ...ancestorsOf(node).map(safeSegment), safeSegment(node.name)];
+  return [name, ...(await ancestorsOf(node)).map(safeSegment), safeSegment(node.name)];
 }
 
 /** 文件在存储介质中的完整路径（不保证已存在） */
-export function mirrorPathFor(node) {
+export async function mirrorPathFor(node) {
   if (!node || node.type !== 'file') return null;
-  const policy = getPolicy(node.policy_id);
+  const policy = await getPolicy(node.policy_id);
   if (!policy) return null;
-  return path.join(accessRoot(policy), MIRROR_DIR, ...segmentsForNode(node));
+  return path.join(accessRoot(policy), MIRROR_DIR, ...(await segmentsForNode(node)));
 }
 
-function blobPath(node) {
+async function blobPath(node) {
   if (!node.hash) return null;
-  const object = db.prepare('SELECT * FROM objects WHERE hash = ?').get(node.hash);
+  const object = await db.prepare('SELECT * FROM objects WHERE hash = ?').get(node.hash);
   if (!object) return null;
-  const full = objectPath(object);
+  const full = await objectPath(object);
   return full && fs.existsSync(full) ? full : null;
 }
 
@@ -115,31 +115,31 @@ function removeEmptyTree(dir) {
 }
 
 /** 为单个文件建立与云盘路径一致的物理链接（硬链接，失败时复制） */
-export function ensureNodeLink(node) {
+export async function ensureNodeLink(node) {
   if (!node || node.type !== 'file' || node.deleted_at) return null;
-  const policy = getPolicy(node.policy_id);
+  const policy = await getPolicy(node.policy_id);
   if (policy) ensureSmbConnection(policy);
-  const blob = blobPath(node);
+  const blob = await blobPath(node);
   if (!policy || !blob) return null;
-  const target = path.join(accessRoot(policy), MIRROR_DIR, ...segmentsForNode(node));
+  const target = path.join(accessRoot(policy), MIRROR_DIR, ...(await segmentsForNode(node)));
   writeLink(blob, target);
   return target;
 }
 
 /** 删除单个文件在存储介质中的镜像；只删文件，保留仍然存在的云盘文件夹 */
-export function removeNodeLink(node) {
+export async function removeNodeLink(node) {
   if (!node || node.type !== 'file') return;
-  const policy = getPolicy(node.policy_id);
+  const policy = await getPolicy(node.policy_id);
   if (!policy) return;
   ensureSmbConnection(policy);
-  const segments = segmentsForNode(node);
+  const segments = await segmentsForNode(node);
   const target = path.join(accessRoot(policy), MIRROR_DIR, ...segments);
   removeFile(target);
 }
 
 /** 递归查询某节点及其全部后代（含已软删除节点），用于移动/还原/彻底删除时批量同步镜像 */
-function subtreeNodes(rootId) {
-  return db
+async function subtreeNodes(rootId) {
+  return await db
     .prepare(
       `WITH RECURSIVE sub(id) AS (
          SELECT id FROM nodes WHERE id = ?
@@ -151,11 +151,11 @@ function subtreeNodes(rootId) {
 }
 
 /** 还原/恢复后，为整棵子树重建镜像文件 */
-export function ensureSubtreeLinks(rootId) {
-  for (const node of subtreeNodes(rootId)) {
+export async function ensureSubtreeLinks(rootId) {
+  for (const node of await subtreeNodes(rootId)) {
     if (node.type === 'file' && !node.deleted_at) {
       try {
-        ensureNodeLink(node);
+        await ensureNodeLink(node);
       } catch (err) {
         console.error('[mirror] ensure', node.id, err.message);
       }
@@ -164,25 +164,25 @@ export function ensureSubtreeLinks(rootId) {
 }
 
 /** 软删除后，移除整棵子树在存储介质中的镜像；文件夹节点本身被删除时才清理其目录树 */
-export function removeSubtreeLinks(rootId) {
-  const nodes = subtreeNodes(rootId);
+export async function removeSubtreeLinks(rootId) {
+  const nodes = await subtreeNodes(rootId);
   for (const node of nodes) {
-    if (node.type === 'file') removeNodeLink(node);
+    if (node.type === 'file') await removeNodeLink(node);
   }
   const root = nodes.find((n) => n.id === rootId);
   if (!root || root.type !== 'folder') return;
   // 文件夹已整体删除：清理它在各存储策略下的空目录树（含该文件夹本身），不触碰父目录
   const policies = new Set(nodes.filter((n) => n.type === 'file' && n.policy_id).map((n) => n.policy_id));
   if (!policies.size) {
-    const policy = defaultPolicy();
+    const policy = await defaultPolicy();
     if (policy) policies.add(policy.id);
   }
   for (const id of policies) {
-    const policy = getPolicy(id);
+    const policy = await getPolicy(id);
     if (!policy) continue;
     try {
       ensureSmbConnection(policy);
-      removeEmptyTree(path.join(accessRoot(policy), MIRROR_DIR, ...segmentsForNode(root)));
+      removeEmptyTree(path.join(accessRoot(policy), MIRROR_DIR, ...(await segmentsForNode(root))));
     } catch (err) {
       console.error('[mirror] remove dir', policy.id, err.message);
     }
@@ -196,19 +196,19 @@ export function removeSubtreeLinks(rootId) {
  * @param {number} movedId 被移动的节点
  * @param {string[]} oldSegments 移动前的路径片段（含用户名与旧名称）
  */
-export function syncMovedNode(movedId, oldSegments) {
-  const moved = db.prepare('SELECT * FROM nodes WHERE id = ?').get(movedId);
+export async function syncMovedNode(movedId, oldSegments) {
+  const moved = await db.prepare('SELECT * FROM nodes WHERE id = ?').get(movedId);
   if (!moved) return;
-  const newPrefix = segmentsForNode(moved);
-  const nodes = subtreeNodes(movedId);
+  const newPrefix = await segmentsForNode(moved);
+  const nodes = await subtreeNodes(movedId);
   for (const node of nodes) {
     if (node.type !== 'file' || node.deleted_at) continue;
     try {
-      const policy = getPolicy(node.policy_id);
+      const policy = await getPolicy(node.policy_id);
       if (policy) ensureSmbConnection(policy);
-      const blob = blobPath(node);
+      const blob = await blobPath(node);
       if (!policy || !blob) continue;
-      const segments = segmentsForNode(node);
+      const segments = await segmentsForNode(node);
       const suffix = segments.slice(newPrefix.length);
       const oldPath = path.join(accessRoot(policy), MIRROR_DIR, ...oldSegments, ...suffix);
       const newPath = path.join(accessRoot(policy), MIRROR_DIR, ...segments);
@@ -224,11 +224,11 @@ export function syncMovedNode(movedId, oldSegments) {
   if (moved.type === 'folder') {
     const policies = new Set(nodes.filter((n) => n.type === 'file' && n.policy_id).map((n) => n.policy_id));
     if (!policies.size) {
-      const policy = defaultPolicy();
+      const policy = await defaultPolicy();
       if (policy) policies.add(policy.id);
     }
     for (const id of policies) {
-      const policy = getPolicy(id);
+      const policy = await getPolicy(id);
       if (!policy) continue;
       try {
         ensureSmbConnection(policy);
@@ -245,12 +245,12 @@ export function syncMovedNode(movedId, oldSegments) {
  * 重命名为对应工号，保证物理目录命名与工号一致。
  * 只在旧目录存在且目标工号目录不存在时重命名；其余残留文件交由 reconcileMirror 清理。
  */
-export function migrateUserFolderNames() {
-  const users = db
+export async function migrateUserFolderNames() {
+  const users = await db
     .prepare("SELECT username, employee_no FROM users WHERE employee_no IS NOT NULL AND employee_no != ''")
     .all();
   let renamed = 0;
-  for (const policy of db.prepare('SELECT * FROM storage_policies').all()) {
+  for (const policy of await db.prepare('SELECT * FROM storage_policies').all()) {
     try {
       ensureSmbConnection(policy);
     } catch {
@@ -274,21 +274,21 @@ export function migrateUserFolderNames() {
 }
 
 /** 首次升级时为存量文件补建镜像路径 */
-export function backfillMirror() {
-  const done = db.prepare("SELECT value FROM settings WHERE key = 'mirror_backfill_done'").get();
+export async function backfillMirror() {
+  const done = await db.prepare("SELECT value FROM settings WHERE key = 'mirror_backfill_done'").get();
   if (done && done.value === '1') return { skipped: true, linked: 0, failed: 0 };
-  const files = db.prepare("SELECT * FROM nodes WHERE type = 'file' AND deleted_at IS NULL").all();
+  const files = await db.prepare("SELECT * FROM nodes WHERE type = 'file' AND deleted_at IS NULL").all();
   let linked = 0;
   let failed = 0;
   for (const node of files) {
     try {
-      if (ensureNodeLink(node)) linked += 1;
+      if (await ensureNodeLink(node)) linked += 1;
     } catch (err) {
       failed += 1;
       console.error('[mirror] backfill', node.id, err.message);
     }
   }
-  db.prepare(
+  await db.prepare(
     "INSERT INTO settings (key, value) VALUES ('mirror_backfill_done', '1') ON CONFLICT(key) DO UPDATE SET value = '1'"
   ).run();
   return { skipped: false, linked, failed };
@@ -298,15 +298,15 @@ export function backfillMirror() {
  * 启动校准：按数据库中的云盘结构重建/校正镜像，并删除镜像目录中不再被引用的残留文件。
  * 用于修复历史版本遗留的旧路径文件，保证“云盘结构 = 存储介质结构”。
  */
-export function reconcileMirror() {
+export async function reconcileMirror() {
   const expected = new Set();
-  const files = db.prepare("SELECT * FROM nodes WHERE type = 'file' AND deleted_at IS NULL").all();
+  const files = await db.prepare("SELECT * FROM nodes WHERE type = 'file' AND deleted_at IS NULL").all();
   for (const node of files) {
-    const target = mirrorPathFor(node);
+    const target = await mirrorPathFor(node);
     if (!target) continue;
     expected.add(path.resolve(target));
     try {
-      ensureNodeLink(node);
+      await ensureNodeLink(node);
     } catch (err) {
       console.error('[mirror] reconcile', node.id, err.message);
     }
@@ -333,7 +333,7 @@ export function reconcileMirror() {
     // 删除文件夹物理目录只发生在“文件夹被移动/删除”时。
   };
 
-  for (const policy of db.prepare('SELECT * FROM storage_policies').all()) {
+  for (const policy of await db.prepare('SELECT * FROM storage_policies').all()) {
     try {
       ensureSmbConnection(policy);
     } catch (err) {

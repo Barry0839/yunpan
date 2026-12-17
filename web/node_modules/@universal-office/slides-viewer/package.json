@@ -1,0 +1,54 @@
+{
+  "name": "@universal-office/slides-viewer",
+  "version": "0.10.0",
+  "description": "Universal Office — the <universal-slides-viewer> web component: a .pptx player faithful to PowerPoint (animations, transitions, slide show).",
+  "homepage": "https://universaloffice.org/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/erichideyuki/universal-office.git",
+    "directory": "slides/packages/viewer"
+  },
+  "bugs": {
+    "url": "https://github.com/erichideyuki/universal-office/issues"
+  },
+  "funding": {
+    "type": "github",
+    "url": "https://github.com/sponsors/erichideyuki"
+  },
+  "type": "module",
+  "main": "./index.js",
+  "module": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.js"
+    }
+  },
+  "sideEffects": true,
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "chunks",
+    "*.LEGAL.txt",
+    "licenses",
+    "media",
+    "README.md",
+    "LICENSE"
+  ],
+  "dependencies": {
+    "@universal-office/font-files": "0.10.0"
+  },
+  "keywords": [
+    "pptx",
+    "ppt",
+    "powerpoint",
+    "presentation",
+    "viewer",
+    "web-component",
+    "custom-element",
+    "canvas",
+    "universal-office"
+  ],
+  "license": "MIT"
+}

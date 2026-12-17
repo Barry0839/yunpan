@@ -1,0 +1,3 @@
+/*! @license MIT — German hyphenation data of the Rust layout (UniversalOffice): Liang patterns generated from the
+ * break points Microsoft Word uses, measured on 300000 words of public word lists (de_DE_frami forms (igerman98/frami, GPL-2.0 or GPL-3.0)).
+ * Notices: core/crates/uo-fonts/data/hyphen/THIRD-PARTY-NOTICES.md. */
