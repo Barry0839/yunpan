@@ -1,0 +1,3 @@
+/*! @license MIT — Italian hyphenation data of the Rust layout (UniversalOffice): Liang patterns generated from the
+ * break points Microsoft Word uses, measured on 230586 words of public word lists (it_IT forms (LibreItalia 5.1.1, GPL-3.0)).
+ * Notices: core/crates/uo-fonts/data/hyphen/THIRD-PARTY-NOTICES.md. */

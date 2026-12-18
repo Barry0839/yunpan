@@ -105,8 +105,8 @@ async function seed() {
       )
       .run(name, quota, singleLimit, ts)
       .then((res) => Number(res.lastInsertRowid));
-  const groupStandard = await mkGroup('标准员工组', 15 * GB, 2 * GB);
-  const groupDesign = await mkGroup('设计部组', 30 * GB, 5 * GB);
+  const groupStandard = await mkGroup('管理部组', 15 * GB, 2 * GB);
+  const groupDesign = await mkGroup('研发组', 30 * GB, 5 * GB);
   const groupAdminDept = await mkGroup('行政部组', 15 * GB, 2 * GB);
 
   const policyId = Number(

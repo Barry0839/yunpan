@@ -6,10 +6,13 @@
 #   bash deploy/uninstall.sh                 # 卸载程序，保留数据目录
 #   bash deploy/uninstall.sh --purge-data    # 卸载程序并彻底删除数据目录
 #
+# 两种方式都会删除 /opt/yunpan-backups（升级备份目录），需要留档请先自行拷贝。
+#
 set -euo pipefail
 
 APP_DIR="/opt/yunpan"
 DATA_DIR="/var/lib/yunpan"
+BACKUP_ROOT="/opt/yunpan-backups"
 SERVICE="yunpan"
 
 info() { echo -e "\033[1;32m[uninstall]\033[0m $*"; }
@@ -66,15 +69,18 @@ if [ -d "$APP_DIR" ]; then
   rm -rf "$APP_DIR"
 fi
 
-# 6. 清理数据目录（仅 --purge-data 时执行）
+# 6. 删除升级备份目录（每次升级产生的 /opt/yunpan-backups/<时间戳>，卸载时一并清理）
+if [ -d "$BACKUP_ROOT" ]; then
+  info "删除升级备份目录 ${BACKUP_ROOT} ..."
+  rm -rf "$BACKUP_ROOT"
+fi
+
+# 7. 清理数据目录（仅 --purge-data 时执行）
 if [ "$PURGE" -eq 1 ]; then
   info "删除数据目录 ${DATA_DIR} ..."
   rm -rf "$DATA_DIR"
 else
   info "已保留数据目录：${DATA_DIR}（如需彻底删除请加 --purge-data）"
-  if [ -d /opt/yunpan-backups ]; then
-    info "升级备份保留在 /opt/yunpan-backups（如需清理请手动删除）"
-  fi
 fi
 
 echo

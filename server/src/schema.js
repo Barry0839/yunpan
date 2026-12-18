@@ -2,10 +2,11 @@ import { db } from './db/index.js';
 import { now } from './utils/misc.js';
 
 /**
- * 数据库结构层：三方言（SQLite / MySQL 8.0 / PostgreSQL 14+）的建表、补列与存量数据迁移。
+ * 数据库结构层：四方言（SQLite / MySQL 8.0 / PostgreSQL 14+ / 达梦 DM8）的建表、补列与存量数据迁移。
  * - 全新库：按当前方言直接建完整表结构（含全部迁移列）
  * - 旧库升级：CREATE IF NOT EXISTS 跳过 → ensureColumn 补列 → 存量数据回填
  * MySQL 特有约束的处理：TEXT 列不能带默认值（用 VARCHAR 代替）；
+ * DM8 的处理：自增主键用 IDENTITY，TEXT 统一落成 VARCHAR（DM 的 TEXT 是 CLOB，无法直接比较/排序）；
  * GROUPS / key 等保留字统一由 db/dialect.js 补反引号，本文件保持标准写法。
  */
 
@@ -28,13 +29,20 @@ function buildDdl(driver) {
       ? 'INTEGER PRIMARY KEY AUTOINCREMENT'
       : driver === 'mysql'
         ? 'INT AUTO_INCREMENT PRIMARY KEY'
-        : 'BIGSERIAL PRIMARY KEY';
+        : driver === 'dm'
+          ? 'BIGINT IDENTITY(1,1) PRIMARY KEY'
+          : 'BIGSERIAL PRIMARY KEY';
   const int = driver === 'sqlite' ? 'INTEGER' : 'INT';
   const big = driver === 'sqlite' ? 'INTEGER' : 'BIGINT';
-  const flag = driver === 'sqlite' ? 'INTEGER' : driver === 'mysql' ? 'TINYINT' : 'SMALLINT';
-  const vc = (n) => (driver === 'mysql' ? `VARCHAR(${n})` : 'TEXT');
+  const flag =
+    driver === 'sqlite'
+      ? 'INTEGER'
+      : driver === 'mysql' || driver === 'dm'
+        ? 'TINYINT'
+        : 'SMALLINT';
+  const vc = (n) => (driver === 'mysql' || driver === 'dm' ? `VARCHAR(${n})` : 'TEXT');
 
-  return [
+  const ddl = [
     // 用户组：配额、单文件上限与操作权限（分享/下载/WebDAV）按组统一控制
     `CREATE TABLE IF NOT EXISTS groups (
       id ${pk},
@@ -214,6 +222,8 @@ function buildDdl(driver) {
       created_at TEXT NOT NULL
     )`,
   ];
+  // DM 的 TEXT 实为 CLOB，不能参与 = / LIKE / ORDER BY，统一落成 VARCHAR(4000)
+  return driver === 'dm' ? ddl.map((sql) => sql.replace(/\bTEXT\b/g, 'VARCHAR(4000)')) : ddl;
 }
 
 /**
@@ -287,11 +297,16 @@ const EXTRA_COLUMNS = {
 async function ensureColumn(table, column, def) {
   const cols = await db.tableColumns(table);
   if (cols.includes(column)) return;
-  const fragment = typeof def === 'string' ? def : def[db.driver];
+  const raw = typeof def === 'string' ? def : def[db.driver] || def.postgres;
+  // DM 沿用 PostgreSQL 的片段，仅把 TEXT/INTEGER 换成 DM 下可比较、可排序的类型
+  const fragment =
+    db.driver === 'dm'
+      ? raw.replace(/\bTEXT\b/g, 'VARCHAR(4000)').replace(/\bINTEGER\b/g, 'INT')
+      : raw;
   await db.exec(`ALTER TABLE ${table} ADD COLUMN ${fragment}`);
 }
 
-/** 建索引：MySQL 8.0 不支持 CREATE INDEX IF NOT EXISTS，改查 information_schema */
+/** 建索引：MySQL 8.0 / DM8 不支持 CREATE INDEX IF NOT EXISTS，改查数据字典 */
 async function ensureIndex(table, name, unique, cols) {
   if (db.driver === 'mysql') {
     const row = await db
@@ -299,6 +314,11 @@ async function ensureIndex(table, name, unique, cols) {
         'SELECT 1 AS x FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ? LIMIT 1'
       )
       .get(table, name);
+    if (!row) await db.exec(`CREATE ${unique ? 'UNIQUE ' : ''}INDEX ${name} ON ${table}(${cols})`);
+  } else if (db.driver === 'dm') {
+    const row = await db
+      .prepare('SELECT 1 AS x FROM USER_INDEXES WHERE INDEX_NAME = ?')
+      .get(name.toUpperCase());
     if (!row) await db.exec(`CREATE ${unique ? 'UNIQUE ' : ''}INDEX ${name} ON ${table}(${cols})`);
   } else {
     await db.exec(`CREATE ${unique ? 'UNIQUE ' : ''}INDEX IF NOT EXISTS ${name} ON ${table}(${cols})`);
@@ -342,6 +362,17 @@ async function migrateData() {
     )
     .run(now());
 
+  // 用户组改名（历史库）：与种子数据保持一致；若新名称已存在则跳过，避免 name 唯一约束冲突
+  for (const [oldName, newName] of [
+    ['标准员工组', '管理部组'],
+    ['设计部组', '研发组'],
+  ]) {
+    const taken = await db.prepare('SELECT 1 AS x FROM groups WHERE name = ?').get(newName);
+    if (!taken) {
+      await db.prepare('UPDATE groups SET name = ? WHERE name = ?').run(newName, oldName);
+    }
+  }
+
   // 工号迁移：老库补 employee_no 列，并按用户 id 顺序为存量账号分配 00001 起的工号
   const userColumns = await db.tableColumns('users');
   if (!userColumns.includes('employee_no')) {
@@ -372,15 +403,19 @@ async function migrateData() {
   // 定向分享迁移：老库补分享对象与审批字段；历史公开外链升级后统一停用
   const shareColumns = await db.tableColumns('share_links');
   if (!shareColumns.includes('target_type')) {
-    const targetDept = db.driver === 'mysql' ? 'VARCHAR(190)' : 'TEXT';
-    const approval = db.driver === 'mysql' ? "VARCHAR(16) NOT NULL DEFAULT 'approved'" : "TEXT NOT NULL DEFAULT 'approved'";
+    const textCol = db.driver === 'dm' ? 'VARCHAR(4000)' : 'TEXT';
+    const targetDept = db.driver === 'mysql' || db.driver === 'dm' ? 'VARCHAR(190)' : 'TEXT';
+    const approval =
+      db.driver === 'mysql' || db.driver === 'dm'
+        ? "VARCHAR(16) NOT NULL DEFAULT 'approved'"
+        : "TEXT NOT NULL DEFAULT 'approved'";
     await db.exec(`ALTER TABLE share_links ADD COLUMN target_type VARCHAR(32)`);
     await db.exec('ALTER TABLE share_links ADD COLUMN target_user_id INTEGER');
     await db.exec(`ALTER TABLE share_links ADD COLUMN target_department ${targetDept}`);
     await db.exec(`ALTER TABLE share_links ADD COLUMN approval_status ${approval}`);
     await db.exec('ALTER TABLE share_links ADD COLUMN approver_id INTEGER');
-    await db.exec('ALTER TABLE share_links ADD COLUMN approved_at TEXT');
-    await db.exec('ALTER TABLE share_links ADD COLUMN reject_reason TEXT');
+    await db.exec(`ALTER TABLE share_links ADD COLUMN approved_at ${textCol}`);
+    await db.exec(`ALTER TABLE share_links ADD COLUMN reject_reason ${textCol}`);
     await db.exec("UPDATE share_links SET status = 'disabled'");
   }
 }

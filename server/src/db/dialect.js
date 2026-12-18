@@ -1,13 +1,14 @@
 /**
  * SQL 方言翻译层。
  * 设计约定：业务代码统一用 SQLite 语法与 ? 占位符书写 SQL（保持与既有代码一致），
- * 本模块在运行时按当前驱动把语句翻译为 MySQL 8.0 / PostgreSQL 14+ 的等价写法。
+ * 本模块在运行时按当前驱动把语句翻译为 MySQL 8.0 / PostgreSQL 14+ / 达梦 DM8 的等价写法。
  * 覆盖的差异点：
- *  - ? 占位符：PostgreSQL 需要 $1..$n
- *  - IS ?：MySQL 用 <=>，PostgreSQL 用 IS NOT DISTINCT FROM（均支持 NULL 匹配）
- *  - INSERT OR IGNORE：MySQL 用 INSERT IGNORE；PostgreSQL 末尾追加 ON CONFLICT DO NOTHING
- *  - ON CONFLICT(key) DO UPDATE SET：MySQL 等价为 ON DUPLICATE KEY UPDATE（SET 子句语法一致）
- *  - COLLATE NOCASE：MySQL 默认排序本就不区分大小写，直接去掉；PostgreSQL 用 LOWER() 对齐
+ *  - ? 占位符：PostgreSQL 需要 $1..$n；DM8 原生支持 ?
+ *  - IS ?：MySQL 用 <=>，PostgreSQL 用 IS NOT DISTINCT FROM，DM8 用 NVL 比较（均支持 NULL 匹配）
+ *  - INSERT OR IGNORE：MySQL 用 INSERT IGNORE；PostgreSQL 末尾追加 ON CONFLICT DO NOTHING；
+ *    DM8 由驱动按普通 INSERT 执行并忽略唯一约束冲突
+ *  - ON CONFLICT(key) DO UPDATE SET：MySQL 等价为 ON DUPLICATE KEY UPDATE；DM8 等价为 MERGE INTO
+ *  - COLLATE NOCASE：MySQL 默认排序本就不区分大小写，直接去掉；PostgreSQL 用 LOWER() 对齐；DM8 去掉
  *  - LIKE 大小写语义：PostgreSQL 用 ILIKE 对齐 SQLite/MySQL 的不区分大小写搜索
  *  - 保留字：GROUPS 是 MySQL 8.0 保留字；settings 表的 key 列也是保留字，自动补反引号
  *  - 自增主键回填：PostgreSQL 的 INSERT 追加 RETURNING id，供 lastInsertRowid 回填
@@ -28,6 +29,7 @@ const AUTO_PK_TABLES = new Set([
 
 export function translateSql(sql, driver) {
   if (driver === 'sqlite') return sql;
+  if (driver === 'dm') return translateDm(String(sql));
   let s = String(sql);
 
   // IS ?：SQLite 专有；等价改写后 NULL 参数同样能匹配（parent_id IS ? 场景）
@@ -85,4 +87,37 @@ export function translateSql(sql, driver) {
   }
 
   return s;
+}
+
+/** settings 表的 upsert 语句（业务里全部是键值对写入/自增，结构一致，可安全改写为 MERGE） */
+const SETTINGS_UPSERT =
+  /^\s*INSERT\s+INTO\s+settings\s*\(\s*key\s*,\s*value\s*\)\s*VALUES\s*\(([\s\S]+?)\)\s*ON\s+CONFLICT\s*\(\s*key\s*\)\s+DO\s+UPDATE\s+SET\s+value\s*=\s*([\s\S]+)$/i;
+
+/**
+ * 达梦 DM8 方言：DM 无 ON CONFLICT / IS NOT DISTINCT FROM / COLLATE NOCASE，
+ * 统一改写为 DM 支持的写法；INSERT OR IGNORE 交由驱动忽略唯一约束冲突。
+ */
+function translateDm(sql) {
+  let s = sql;
+  // IS ?：用 NVL 兜底 NULL 匹配（业务中该写法只出现在数值型 id 列上）
+  s = s.replace(/\b(\w+)\s+IS\s+\?/gi, 'NVL($1, -1) = NVL(?, -1)');
+  // COLLATE NOCASE：DM 按库/列排序规则排序，去掉 SQLite 专用修饰
+  s = s.replace(/\s*\bCOLLATE\s+NOCASE\b/gi, '');
+  // 类型名对齐：DM 同时支持 INT/INTEGER，统一用 INT 减少歧义
+  s = s.replace(/\bAS\s+INTEGER\b/gi, 'AS INT');
+
+  const m = SETTINGS_UPSERT.exec(s);
+  if (!m) return s;
+  const vals = /^\s*([^,]+?)\s*,\s*([\s\S]+?)\s*$/.exec(m[1]);
+  if (!vals) return s;
+  const update = m[2]
+    .trim()
+    .replace(/\bexcluded\s*\.\s*value\b/gi, 's.v')
+    .replace(/(?<![\w.])value\b/gi, 't.value');
+  return (
+    `MERGE INTO settings t USING (SELECT ${vals[1]} AS k, ${vals[2]} AS v FROM DUAL) s\n` +
+    'ON (t.key = s.k)\n' +
+    `WHEN MATCHED THEN UPDATE SET value = ${update}\n` +
+    'WHEN NOT MATCHED THEN INSERT (key, value) VALUES (s.k, s.v)'
+  );
 }

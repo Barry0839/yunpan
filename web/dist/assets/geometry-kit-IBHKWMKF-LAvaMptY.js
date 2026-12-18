@@ -1,1 +1,0 @@
-import{r as e,g as r}from"./index-BNPAQRh1.js";import{ax as t,ay as a}from"./ribbon-tab-cue-X3TCVZSJ-BgTOfe7J.js";import"./index-CyMnUluz.js";import"./xpath-runtime-CmnfBMG1.js";var o={evaluatePresetShape:a,lookupPresetShape:t};e(r,o);export{o as XLSX_GEOMETRY_KIT};

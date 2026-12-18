@@ -3,13 +3,14 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "企业云盘服务端：Express + SQLite / MySQL 8.0 / PostgreSQL 14+",
+  "description": "企业云盘服务端：Express + SQLite / MySQL 8.0 / PostgreSQL 14+ / 达梦 DM8",
   "scripts": {
     "dev": "node --watch src/index.js",
     "start": "node src/index.js"
   },
   "dependencies": {
     "cors": "^2.8.5",
+    "dmdb": "^1.0.52452",
     "express": "^4.21.2",
     "jsonwebtoken": "^9.0.2",
     "mime-types": "^2.1.35",

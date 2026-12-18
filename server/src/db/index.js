@@ -3,6 +3,7 @@ import { translateSql } from './dialect.js';
 import { createSqliteDriver } from './sqlite.js';
 import { createMysqlDriver } from './mysql.js';
 import { createPostgresDriver } from './postgres.js';
+import { createDmDriver } from './dm.js';
 
 /**
  * 统一数据库访问层（异步 API）。
@@ -20,7 +21,9 @@ const impl =
     ? createMysqlDriver(DB_CONFIG)
     : DB_CONFIG.driver === 'postgres'
       ? createPostgresDriver(DB_CONFIG)
-      : createSqliteDriver(DB_CONFIG);
+      : DB_CONFIG.driver === 'dm'
+        ? createDmDriver(DB_CONFIG)
+        : createSqliteDriver(DB_CONFIG);
 
 const translated = new Map();
 function toDialect(sql) {

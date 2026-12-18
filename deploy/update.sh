@@ -23,6 +23,9 @@ PORT="4000"
 SERVICE="yunpan"
 ENV_FILE="/etc/yunpan/yunpan.env"
 BACKUP_ROOT="/opt/yunpan-backups"
+# 升级备份保留份数：每次成功升级后只保留最近 N 份，避免反复升级把备份目录堆满
+# 可用环境变量覆盖，例如 YUNPAN_BACKUP_KEEP=10 bash deploy/update.sh
+BACKUP_KEEP="${YUNPAN_BACKUP_KEEP:-5}"
 NPM_REGISTRY=""                              # 可选：npm 镜像
 
 # npm 参数统一在脚本级定义，供构建、依赖安装和回滚分支复用
@@ -252,6 +255,9 @@ fi
 case "$PORT" in
   ''|*[!0-9]*) fail "环境文件中的 PORT 无效：${PORT}" ;;
 esac
+case "$BACKUP_KEEP" in
+  ''|*[!0-9]*) warn "备份保留份数无效：${BACKUP_KEEP}，按 5 份处理"; BACKUP_KEEP=5 ;;
+esac
 
 info "更新源：${SRC_DIR}"
 info "目标目录：${APP_DIR}（保留数据与环境变量）"
@@ -306,6 +312,21 @@ restore_backup() {
     npm install "${reg[@]}" --omit=dev --no-audit --no-fund >/dev/null 2>&1 || true
   fi
   systemctl start "$SERVICE" || true
+}
+
+# 清理历史升级备份：目录名固定为 YYYYmmdd-HHMMSS，按名称倒序即可视为新旧顺序；
+# 只处理匹配该格式的目录，其它手工放入的文件/目录不会被动删除
+prune_backups() {
+  [ -d "$BACKUP_ROOT" ] || return 0
+  local i=0 d
+  while IFS= read -r d; do
+    i=$((i + 1))
+    [ "$i" -le "$BACKUP_KEEP" ] && continue
+    rm -rf "${BACKUP_ROOT:?}/$d"
+    info "已清理过期备份：$d"
+  done < <(
+    ls -1 "$BACKUP_ROOT" 2>/dev/null | grep -E '^[0-9]{8}-[0-9]{6}$' | sort -r || true
+  )
 }
 
 info "部署后端 ..."
@@ -373,7 +394,10 @@ if [ "$healthy" -ne 1 ]; then
   fail "健康检查未通过，已恢复更新前版本；日志：journalctl -u yunpan -e"
 fi
 
+# 升级成功后按 BACKUP_KEEP 清理更早的备份，避免 /opt/yunpan-backups 无限增长
+prune_backups
+
 echo
 info "更新完成，健康检查通过，当前版本：${NEW_VERSION}"
-info "备份位置：${BACKUP_DIR}"
+info "备份位置：${BACKUP_DIR}（保留最近 ${BACKUP_KEEP} 份，可用 YUNPAN_BACKUP_KEEP 调整）"
 info "查看状态：systemctl status yunpan    查看日志：journalctl -u yunpan -ef"

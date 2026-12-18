@@ -1,8 +1,8 @@
 # 企业云盘 YunPan
 
 - 版本：1.0.0
-- 构建时间：2026-12-17 12:09:37
-- 技术栈：Node.js（>= 22.5，`node:sqlite`）+ Express + SQLite + React 18 + Ant Design 5
+- 构建时间：2026-12-18 10:24:00
+- 技术栈：Node.js（>= 22.5，`node:sqlite`）+ Express + 多数据库（SQLite 默认 / MySQL 8.0 / PostgreSQL 14+ / 达梦 DM8，配置文件可切换）+ React 18 + Ant Design 5
 
 ## 功能概览
 
@@ -120,7 +120,7 @@ bash deploy/update.sh /path/to/new/source --force
 
 升级过程会：
 
-- 备份到 `/opt/yunpan-backups/<时间戳>`（含后端、前端产物、版本文件）
+- 备份到 `/opt/yunpan-backups/<时间戳>`（含后端、前端产物、版本文件），每次升级都会新增一份；脚本默认只保留最近 5 份并自动清理更早的备份，可用 `YUNPAN_BACKUP_KEEP=10 bash deploy/update.sh` 调整
 - 保留 `/etc/yunpan/yunpan.env` 与数据目录，不重置密钥或密码
 - 启动后做健康检查，失败自动回滚到更新前版本（含版本文件）
 
@@ -137,6 +137,8 @@ bash deploy/uninstall.sh --purge-data
 ```
 
 卸载时会自动卸载应用建立的 SMB 挂载；存在未卸载挂载时 `--purge-data` 会终止，避免误删共享文件。
+
+两种卸载方式都会删除升级备份目录 `/opt/yunpan-backups`（如需留档请先自行拷贝）；数据目录仅在 `--purge-data` 时删除。
 
 ## 运维常用命令
 

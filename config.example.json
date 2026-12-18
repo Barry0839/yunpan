@@ -1,0 +1,35 @@
+{
+  "_readme": "数据库配置示例：driver 可选 sqlite / mysql / postgres / dm（达梦 DM8）。sqlite.file 留空表示使用数据目录下的 yunpan.db；切换 MySQL/PostgreSQL/DM8 前请先创建好数据库与账号，并把密码改为强口令。DM8 的 database 对应登录模式（schema），留空使用账号默认模式。环境变量 YUNPAN_DB_* 的优先级高于本文件。",
+  "database": {
+    "driver": "sqlite",
+    "sqlite": {
+      "file": ""
+    },
+    "mysql": {
+      "host": "127.0.0.1",
+      "port": 3306,
+      "user": "yunpan",
+      "password": "请修改为强口令",
+      "database": "yunpan",
+      "poolSize": 10,
+      "ssl": false
+    },
+    "postgres": {
+      "host": "127.0.0.1",
+      "port": 5432,
+      "user": "yunpan",
+      "password": "请修改为强口令",
+      "database": "yunpan",
+      "poolSize": 10,
+      "ssl": false
+    },
+    "dm": {
+      "host": "127.0.0.1",
+      "port": 5236,
+      "user": "SYSDBA",
+      "password": "请修改为强口令",
+      "database": "YUNPAN",
+      "poolSize": 10
+    }
+  }
+}

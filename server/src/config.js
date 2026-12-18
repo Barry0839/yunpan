@@ -36,17 +36,18 @@ export const STORAGE_DIR = path.join(DATA_DIR, 'storage');
 export const DB_FILE = path.join(DATA_DIR, 'yunpan.db');
 
 /**
- * 数据库配置：默认 SQLite（零配置可用）；通过根目录 config.json 或环境变量切换 MySQL 8.0 / PostgreSQL 14+。
+ * 数据库配置：默认 SQLite（零配置可用）；通过根目录 config.json 或环境变量切换 MySQL 8.0 / PostgreSQL 14+ / 达梦 DM8。
  * config.json 结构见根目录 config.example.json：
- *   { "database": { "driver": "sqlite|mysql|postgres", "mysql": {...}, "postgres": {...} } }
+ *   { "database": { "driver": "sqlite|mysql|postgres|dm", "mysql": {...}, "postgres": {...}, "dm": {...} } }
  * 环境变量优先级高于配置文件：YUNPAN_DB_DRIVER / YUNPAN_DB_HOST / YUNPAN_DB_PORT /
  * YUNPAN_DB_USER / YUNPAN_DB_PASSWORD / YUNPAN_DB_NAME / YUNPAN_DB_POOL / YUNPAN_DB_SSL / YUNPAN_DB_FILE
+ * DM8 说明：端口默认 5236，database 对应登录模式（schema），留空则使用账号默认模式。
  */
 export const DB_CONFIG = (() => {
   const cfgFile = process.env.YUNPAN_CONFIG || path.join(ROOT, 'config.json');
   let file = {};
   // 配置文件不存在 => 保持零配置 SQLite；存在但解析失败 => 直接报错，
-  // 避免管理员已切换 MySQL/PostgreSQL 却因格式错误（如 Windows 编辑器写入的 BOM）静默退回 SQLite
+  // 避免管理员已切换 MySQL/PostgreSQL/DM8 却因格式错误（如 Windows 编辑器写入的 BOM）静默退回 SQLite
   if (fs.existsSync(cfgFile)) {
     const text = fs.readFileSync(cfgFile, 'utf8').replace(/^\uFEFF/, '');
     try {
@@ -55,28 +56,32 @@ export const DB_CONFIG = (() => {
       throw new Error(`数据库配置文件解析失败: ${cfgFile}（${err.message}）`);
     }
   }
-  const driver = String(
+  let driver = String(
     process.env.YUNPAN_DB_DRIVER || file?.database?.driver || 'sqlite'
   ).toLowerCase();
-  if (!['sqlite', 'mysql', 'postgres'].includes(driver)) {
-    throw new Error(`不支持的数据库驱动: ${driver}（可选 sqlite / mysql / postgres）`);
+  // 达梦常用写法 dm8 / dameng，统一归一为 dm
+  if (driver === 'dm8' || driver === 'dameng') driver = 'dm';
+  if (!['sqlite', 'mysql', 'postgres', 'dm'].includes(driver)) {
+    throw new Error(`不支持的数据库驱动: ${driver}（可选 sqlite / mysql / postgres / dm，dm 亦可写作 dm8）`);
   }
   if (driver === 'sqlite') {
     // 显式配置的路径按项目根目录解析（相对路径不会随启动目录漂移）；留空则用数据目录下的默认库
     const rawFile = process.env.YUNPAN_DB_FILE || file?.database?.sqlite?.file || '';
     return { driver, file: rawFile ? path.resolve(ROOT, rawFile) : DB_FILE };
   }
+  const defaults = {
+    mysql: { port: 3306, user: 'yunpan', database: 'yunpan' },
+    postgres: { port: 5432, user: 'yunpan', database: 'yunpan' },
+    dm: { port: 5236, user: 'SYSDBA', database: '' },
+  }[driver];
   return {
     driver,
     host: process.env.YUNPAN_DB_HOST || file?.database?.[driver]?.host || '127.0.0.1',
-    port: Number(
-      process.env.YUNPAN_DB_PORT ||
-        file?.database?.[driver]?.port ||
-        (driver === 'mysql' ? 3306 : 5432)
-    ),
-    user: process.env.YUNPAN_DB_USER || file?.database?.[driver]?.user || 'yunpan',
+    port: Number(process.env.YUNPAN_DB_PORT || file?.database?.[driver]?.port || defaults.port),
+    user: process.env.YUNPAN_DB_USER || file?.database?.[driver]?.user || defaults.user,
     password: process.env.YUNPAN_DB_PASSWORD || file?.database?.[driver]?.password || '',
-    database: process.env.YUNPAN_DB_NAME || file?.database?.[driver]?.database || 'yunpan',
+    database:
+      process.env.YUNPAN_DB_NAME ?? file?.database?.[driver]?.database ?? defaults.database,
     poolSize: Number(process.env.YUNPAN_DB_POOL || file?.database?.[driver]?.poolSize || 10),
     ssl: String(process.env.YUNPAN_DB_SSL || file?.database?.[driver]?.ssl || 'false') === 'true',
   };

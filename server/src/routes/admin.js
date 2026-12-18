@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Router } from 'express';
 import { db, createPersonalSpace } from '../db.js';
-import { STORAGE_DIR, GB } from '../config.js';
+import { STORAGE_DIR, GB, ROOT, DB_CONFIG } from '../config.js';
 import { clientIp, requireRole } from '../middleware/auth.js';
 import { audit, queryAudit, auditAll } from '../services/audit.js';
 import { policyDisk, diskSummary } from '../services/storage.js';
@@ -325,11 +325,11 @@ router.post('/users', ah(async (req, res) => {
       return res.status(400).json({ code: 'INVALID_DEPARTMENT', message: '请选择该公司下的有效部门' });
     }
   }
-  // 个人空间由管理员在新建用户时分配：默认分配 5GB，0 表示不分配；分配后自动创建「个人空间」根目录
+  // 个人空间由管理员在新建用户时分配：默认值取「系统设置」中的 personal_default_quota_gb（默认 5GB），0 表示不分配
   const personalQuotaRaw = req.body?.personalQuotaGb;
   const personalQuotaGb =
     personalQuotaRaw === undefined || personalQuotaRaw === null || personalQuotaRaw === ''
-      ? 5
+      ? await settingInt('personal_default_quota_gb', 5)
       : Number(personalQuotaRaw);
   if (!Number.isFinite(personalQuotaGb) || personalQuotaGb < 0 || personalQuotaGb > 1024) {
     return res.status(400).json({ code: 'INVALID_PERSONAL_QUOTA', message: '个人空间容量需为 0-1024 GB' });
@@ -1140,6 +1140,8 @@ router.put('/settings', requireRole('R1'), ah(async (req, res) => {
     'share_max_expire_days',
     'recycle_retention_days',
     'site_name',
+    // 新建用户时默认分配的个人空间容量（GB），0 表示不分配
+    'personal_default_quota_gb',
   ];
   for (const key of allowed) {
     if (req.body[key] !== undefined) {
@@ -1151,6 +1153,175 @@ router.put('/settings', requireRole('R1'), ah(async (req, res) => {
   }
   await audit(req.user, 'settings.update', 'settings', null, req.body, clientIp(req));
   res.json({ ok: true });
+}));
+
+/* ---------------- 数据库配置（写入 config.json，重启服务后生效） ---------------- */
+const DB_DRIVERS = {
+  sqlite: { label: 'SQLite（本地文件，零配置）' },
+  mysql: { label: 'MySQL 8.0', port: 3306, user: 'yunpan', database: 'yunpan' },
+  postgres: { label: 'PostgreSQL 14+', port: 5432, user: 'yunpan', database: 'yunpan' },
+  dm: { label: '达梦 DM8', port: 5236, user: 'SYSDBA', database: '' },
+};
+// 环境变量优先级高于 config.json，界面上需要提示哪些项会被环境变量覆盖
+const DB_ENV_KEYS = [
+  'YUNPAN_DB_DRIVER',
+  'YUNPAN_DB_HOST',
+  'YUNPAN_DB_PORT',
+  'YUNPAN_DB_USER',
+  'YUNPAN_DB_PASSWORD',
+  'YUNPAN_DB_NAME',
+  'YUNPAN_DB_POOL',
+  'YUNPAN_DB_SSL',
+  'YUNPAN_DB_FILE',
+];
+
+function dbConfigPath() {
+  return process.env.YUNPAN_CONFIG || path.join(ROOT, 'config.json');
+}
+
+function readDbConfigFile() {
+  const file = dbConfigPath();
+  if (!fs.existsSync(file)) return {};
+  const text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+  if (!text.trim()) return {};
+  return JSON.parse(text) || {};
+}
+
+router.get('/db-config', requireRole('R1'), ah(async (req, res) => {
+  const saved = readDbConfigFile().database || {};
+  const driver = DB_CONFIG.driver;
+  const section = saved[driver] || {};
+  res.json({
+    driver,
+    host: section.host || '',
+    port: section.port ?? DB_DRIVERS[driver]?.port ?? '',
+    user: section.user || '',
+    database: section.database ?? '',
+    poolSize: section.poolSize ?? DB_CONFIG.poolSize ?? '',
+    ssl: !!section.ssl,
+    sqliteFile: saved.sqlite?.file || '',
+    hasPassword: !!section.password,
+    configFile: dbConfigPath(),
+    envOverrides: DB_ENV_KEYS.filter((key) => process.env[key] !== undefined && process.env[key] !== ''),
+    drivers: Object.entries(DB_DRIVERS).map(([value, v]) => ({
+      value,
+      label: v.label,
+      port: v.port,
+      user: v.user,
+      database: v.database,
+    })),
+  });
+}));
+
+/** 枚举达梦 DM8 的模式（schema）：可用界面当前填写的连接参数，密码留空则沿用已保存值 */
+router.get('/db-schemas', requireRole('R1'), ah(async (req, res) => {
+  const saved = (readDbConfigFile().database || {}).dm || {};
+  const host = String(req.query.host || saved.host || '127.0.0.1');
+  const port = Number(req.query.port || saved.port || 5236);
+  const user = String(req.query.user || saved.user || 'SYSDBA');
+  const password =
+    typeof req.query.password === 'string' && req.query.password !== ''
+      ? req.query.password
+      : saved.password || '';
+  let pool;
+  try {
+    const mod = await import('dmdb');
+    const dmdb = mod.default || mod;
+    dmdb.outFormat = dmdb.OUT_FORMAT_OBJECT;
+    const qs = new URLSearchParams({ columnNameCase: 'lower', autoCommit: 'true' });
+    const connectString =
+      `dm://${encodeURIComponent(user)}:${encodeURIComponent(password)}` +
+      `@${host}:${port}?${qs.toString()}`;
+    // dmdb 的 createPool 返回 Promise<Pool>；queueTimeout 避免库不可达时界面等待 60 秒
+    pool = await dmdb.createPool({ connectString, poolMax: 1, queueTimeout: 6000 });
+    const conn = await pool.getConnection();
+    let rows = [];
+    try {
+      // SYS.SYSOBJECTS 中 TYPE$='SCH' 即模式；个别版本无该视图时退回 ALL_USERS
+      const r = await conn.execute(
+        "SELECT NAME AS name FROM SYS.SYSOBJECTS WHERE TYPE$ = 'SCH' ORDER BY NAME",
+        [],
+        { autoCommit: true }
+      );
+      rows = r.rows || [];
+    } catch {
+      const r = await conn.execute('SELECT USERNAME AS name FROM ALL_USERS ORDER BY USERNAME', [], {
+        autoCommit: true,
+      });
+      rows = r.rows || [];
+    }
+    await conn.close();
+    res.json({ schemas: rows.map((r) => String(r.name)).filter(Boolean) });
+  } catch (err) {
+    // 连不上时不阻断界面：返回空列表与原因，管理员仍可手工填写模式名
+    res.json({ schemas: [], error: String(err?.message || err) });
+  } finally {
+    if (pool) {
+      try {
+        await pool.close(0);
+      } catch {
+        /* 关闭失败忽略 */
+      }
+    }
+  }
+}));
+
+router.put('/db-config', requireRole('R1'), ah(async (req, res) => {
+  const raw = String(req.body?.driver || '').trim().toLowerCase();
+  // 达梦常用写法 dm8 / dameng，统一按 dm 保存
+  const driver = raw === 'dm8' || raw === 'dameng' ? 'dm' : raw;
+  if (!DB_DRIVERS[driver]) {
+    return res.status(400).json({ code: 'INVALID_DRIVER', message: '不支持的数据库驱动' });
+  }
+  const cfg = readDbConfigFile();
+  const database = { ...(cfg.database || {}), driver };
+  if (driver === 'sqlite') {
+    // 留空表示使用数据目录下的默认库（data/yunpan.db）
+    database.sqlite = { ...(database.sqlite || {}), file: String(req.body?.sqliteFile || '').trim() };
+  } else {
+    const host = String(req.body?.host || '').trim();
+    if (!host) return res.status(400).json({ code: 'INVALID_HOST', message: '请填写数据库地址' });
+    const port = Number(req.body?.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return res.status(400).json({ code: 'INVALID_PORT', message: '端口需为 1-65535 的整数' });
+    }
+    const user = String(req.body?.user || '').trim();
+    if (!user) return res.status(400).json({ code: 'INVALID_USER', message: '请填写数据库账号' });
+    const prev = database[driver] || {};
+    const rawPool = req.body?.poolSize;
+    const poolSize = rawPool === undefined || rawPool === null || rawPool === '' ? prev.poolSize ?? 10 : Number(rawPool);
+    if (!Number.isInteger(poolSize) || poolSize < 1 || poolSize > 200) {
+      return res.status(400).json({ code: 'INVALID_POOL', message: '连接池大小需为 1-200 的整数' });
+    }
+    // 密码留空表示沿用已保存的密码，避免界面上看不到密码时被误清空
+    const password =
+      typeof req.body?.password === 'string' && req.body.password !== '' ? req.body.password : prev.password || '';
+    database[driver] = {
+      ...prev,
+      host,
+      port,
+      user,
+      password,
+      database: String(req.body?.database ?? '').trim(),
+      poolSize,
+      ssl: !!req.body?.ssl,
+    };
+  }
+  cfg.database = database;
+  const file = dbConfigPath();
+  const tmp = `${file}.tmp`;
+  // 原子写入：先写临时文件再改名，避免写一半导致下次启动解析失败
+  fs.writeFileSync(tmp, `${JSON.stringify(cfg, null, 2)}\n`, { mode: 0o600 });
+  fs.renameSync(tmp, file);
+  await audit(
+    req.user,
+    'settings.db_config',
+    'config',
+    null,
+    { driver, host: database[driver]?.host || '', port: database[driver]?.port || '', poolSize: database[driver]?.poolSize || '' },
+    clientIp(req)
+  );
+  res.json({ ok: true, restartRequired: true });
 }));
 
 export default router;
